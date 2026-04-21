@@ -12,18 +12,18 @@ Living document. Update the status markers as phases progress. Don't treat this 
 
 ---
 
-## Phase 0 — Teardown & foundation ⬜
+## Phase 0 — Teardown & foundation ✅
 
 Clear dead code. Land the architectural foundation (bus + template actor + first real actor) so every later phase is just "copy the template."
 
-- ⬜ Decide fate of `Server/`, `App/`, `Web/` top-level dirs (delete outright vs. archive branch). User decision required.
-- ⬜ In `Device/src/`: delete `server_client.[ch]`, strip `main.c` down to platform init + actor boot sequence, replace `storage.c` wholesale (NVS provisioning code is gone).
-- ⬜ Create module directory layout matching `ARCHITECTURE.md` roster: `audio/`, `storage/`, `rfid/`, `controls/`, `leds/`, `power/`, `webui/`, `playback/`.
-- ⬜ Land `msg_t` + `msg_kind_t` enum in a shared header (`include/messages.h`).
-- ⬜ Implement `lib/bus/` — `bus_init`, `bus_subscribe`, `bus_publish`, `bus_publish_from_isr`. ~50 LOC.
-- ⬜ Write the **template actor** (skeleton `.h`/`.c` pair) documenting the canonical pattern: task creation, queue, state enum, dispatcher, tag/logging.
-- ⬜ Build `leds/` actor end-to-end from the template (first real consumer of the pattern). Drive the WS2812 ring via ESP-IDF's `rmt`-based LED strip API. Subscribe to one test message kind.
-- ⬜ From `app_main`, publish a test message; verify ring responds.
+- ✅ Decide fate of `Server/`, `App/`, `Web/` top-level dirs — **straight delete** (with git-init baseline first for recovery).
+- ✅ In `Device/src/`: delete `server_client.[ch]`, `wifi_portal.[ch]`, `storage.[ch]`, `status_led.[ch]`, `app_config.h`; strip `main.c` down to platform init + actor boot sequence.
+- ✅ Create module directory layout matching `ARCHITECTURE.md` roster (started with `src/bus/` and `src/leds/`; other actor dirs created as each phase needs them).
+- ✅ Land `msg_t` + `msg_kind_t` enum in `include/messages.h` with the full kind enum and payload union for all planned actors.
+- ✅ Implement `src/bus/` (path updated from `lib/bus/`) — `bus_init`, `bus_subscribe`, `bus_publish`, `bus_publish_from_isr`. ~50 LOC.
+- ✅ Canonical actor template established as `src/leds/leds.c` itself (well-commented; pointer from ARCHITECTURE.md).
+- ✅ Build `leds/` actor end-to-end. Drives the on-board WS2812 (GPIO 48) via `espressif/led_strip` v3. Subscribes to `MSG_TEST_BLINK` plus placeholders for Phase 5 message kinds.
+- ✅ From `app_main`, publish a test message; ring responds (verified Apr 2026: 3 × green blink on DevKitC GPIO 48, correct state-machine trace in logs).
 
 **Exit criterion:** firmware builds and runs; publishing a message from `app_main` causes a visible effect on the LED ring. The architecture is proven livable.
 
@@ -211,3 +211,4 @@ These don't block any phase but should be resolved by the end of the correspondi
 ## Log of significant plan changes
 
 - *(Apr 2026)* — Initial plan written. Architecture chosen as actor-on-FreeRTOS with event bus. SQLite swapped out for JSON + RAM-authoritative state before any code was written.
+- *(Apr 2026)* — Phase 0 complete. Git initialized with baseline snapshot; `Server/App/Web` deleted; event bus + leds actor live; pattern verified on hardware. Speaker bring-up open item (bass crackle) also closed in this window: 470 µF + 100 nF at amp VIN/GND is the confirmed fix.

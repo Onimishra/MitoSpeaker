@@ -70,7 +70,8 @@ Messages are value types. Queues carry `msg_t` by value (small, stack-allocated 
 
 ### Event bus
 
-A tiny broker in `lib/bus/`. API:
+A tiny broker in `src/bus/`, with the public API in `include/bus.h`.
+API:
 
 ```c
 void bus_init(void);
@@ -173,6 +174,10 @@ Each `*_start()` creates the actor's task(s), queue, and subscribes to its messa
 - Actors handle their own errors. An SD error inside `storage/` does not crash the system; it emits an `MSG_STORAGE_ERROR` and enters a degraded state.
 - The task watchdog is enabled. Every long-running task pets it regularly.
 - `ESP_ERROR_CHECK` is used only during startup, never inside the message loop — a bug in a message handler should not reboot the device during normal use.
+
+## Template actor
+
+The canonical actor implementation is [`src/leds/leds.c`](src/leds/leds.c). When adding a new actor, copy its structure: file-scope static state, one task, one queue, one state enum, a dispatcher in the task body, per-kind handler functions, and a `*_start()` that allocates the queue, initializes owned hardware, subscribes to message kinds, and starts the task. Nothing else should touch an actor's state; the only way to affect it is to publish a message it subscribes to.
 
 ## State machines
 
