@@ -1,0 +1,213 @@
+# PLAN.md — Device firmware implementation
+
+Living document. Update the status markers as phases progress. Don't treat this as a contract — reorder or break phases apart if reality demands it, but record why here.
+
+**Status legend:** ⬜ not started · 🟡 in progress · ✅ done · ⏸ paused · ❌ dropped
+
+**Canonical references:**
+- Product vision — [`AGENTS.md`](AGENTS.md) (top-level) and [`Device/AGENTS.md`](AGENTS.md)
+- Concurrency / communication model — [`ARCHITECTURE.md`](ARCHITECTURE.md)
+- Hardware BOM — [`BOM.md`](BOM.md)
+- Audio bring-up findings (from Apr 2026) — `memory/project_speaker_bringup.md`
+
+---
+
+## Phase 0 — Teardown & foundation ⬜
+
+Clear dead code. Land the architectural foundation (bus + template actor + first real actor) so every later phase is just "copy the template."
+
+- ⬜ Decide fate of `Server/`, `App/`, `Web/` top-level dirs (delete outright vs. archive branch). User decision required.
+- ⬜ In `Device/src/`: delete `server_client.[ch]`, strip `main.c` down to platform init + actor boot sequence, replace `storage.c` wholesale (NVS provisioning code is gone).
+- ⬜ Create module directory layout matching `ARCHITECTURE.md` roster: `audio/`, `storage/`, `rfid/`, `controls/`, `leds/`, `power/`, `webui/`, `playback/`.
+- ⬜ Land `msg_t` + `msg_kind_t` enum in a shared header (`include/messages.h`).
+- ⬜ Implement `lib/bus/` — `bus_init`, `bus_subscribe`, `bus_publish`, `bus_publish_from_isr`. ~50 LOC.
+- ⬜ Write the **template actor** (skeleton `.h`/`.c` pair) documenting the canonical pattern: task creation, queue, state enum, dispatcher, tag/logging.
+- ⬜ Build `leds/` actor end-to-end from the template (first real consumer of the pattern). Drive the WS2812 ring via ESP-IDF's `rmt`-based LED strip API. Subscribe to one test message kind.
+- ⬜ From `app_main`, publish a test message; verify ring responds.
+
+**Exit criterion:** firmware builds and runs; publishing a message from `app_main` causes a visible effect on the LED ring. The architecture is proven livable.
+
+**Hardware needed:** DevKitC + WS2812 ring.
+
+**Risks:** low. LED strip API is well-trodden.
+
+---
+
+## Phase 1 — Foundation actors ⬜
+
+Replicate the template for the remaining hardware-facing actors. Order within the phase doesn't matter — pick whichever hardware is wired.
+
+- ⬜ `storage/` — mount SD over SPI2, load `/mito/*.json` into RAM structs, expose read accessors + `storage_write_atomic()`. Create default empty JSONs on first boot. Subscribe to save-request messages.
+- ⬜ `rfid/` — RC522 on SPI3. Poll loop, UID normalization, debounced `MSG_RFID_CARD_INSERTED` / `MSG_RFID_CARD_REMOVED` events on the bus.
+- ⬜ `controls/` — GPIO debounce, rotary quadrature decode, long-press state machine, **locked/normal substate** (locked mode gates all output except the 5 s prev+next chord). Subscribes to `MSG_WEB_MODE_ENTERED` / `EXITED` to switch substates.
+
+**Exit criterion:** each actor has a self-test routine (UART command) that exercises it. `storage/` round-trips a test playlist through disk. `rfid/` reports UIDs. `controls/` prints every button/rotary event.
+
+**Hardware needed:** SD breakout, RC522, buttons, rotary encoder on breadboard.
+
+**Risks:** SPI bus separation (SD on SPI2, RC522 on SPI3) should be uneventful on ESP32-S3 but double-check pin constraints first.
+
+---
+
+## Phase 2 — Content model ⬜
+
+Turn raw storage access into a playback-shaped API inside `storage/`.
+
+- ⬜ File indexer: scan SD for `.mp3` files, reconcile `tracks.json` (add new, mark missing).
+- ⬜ Playlist operations: create / list / reorder / delete / add-track / remove-track.
+- ⬜ Card association: `assoc_card(uid, playlist_id)`, `playlist_for_card(uid)`.
+- ⬜ State operations: `save_playback_state(playlist_id, track_idx, position_ms)`, `load_playback_state(playlist_id)` — all go through `storage_write_atomic()`.
+- ⬜ **Developer seed CLI** (UART command): create a playlist, add tracks, associate with a test card UID. Unblocks Phase 3/4 development before the web UI exists.
+
+**Exit criterion:** via UART, create a playlist, associate a card UID, verify everything round-trips across a reboot.
+
+**Risks:** none beyond ordinary FatFs quirks.
+
+---
+
+## Phase 3 — Audio path ⬜
+
+Rebuild the speaker bring-up pipeline, reading from SD instead of HTTP. Re-use the proven two-task + StreamBuffer pattern. Expose an actor-style control surface over messages.
+
+- ⬜ Add `chmorgan/esp-libhelix-mp3` dependency (permanent this time, not per-variant).
+- ⬜ Internal task A: pull MP3 bytes from an SD file into the StreamBuffer.
+- ⬜ Internal task B: decode + write PCM to I2S (carry over pin config, volume scaling, I2S reconfig on rate change from the bring-up findings).
+- ⬜ Control-surface messages: `MSG_AUDIO_PLAY {path, start_ms}`, `MSG_AUDIO_PAUSE`, `MSG_AUDIO_RESUME`, `MSG_AUDIO_STOP`, `MSG_AUDIO_SET_VOLUME`.
+- ⬜ Emit: `MSG_AUDIO_TRACK_ENDED`, `MSG_AUDIO_POSITION_TICK` (~1 Hz, for state persistence).
+- ⬜ Software volume driven by encoder rotation events.
+
+**Exit criterion:** UART command `play /music/test.mp3` actually plays; volume from encoder works; `TRACK_ENDED` fires on natural end.
+
+**Hardware needed:** MAX98357A wired per the bring-up notes. Decoupling caps installed (the open item from the audio bring-up).
+
+**Open item from bring-up:** the bass-crackle-at-volume issue is still unresolved. Test with the caps installed as part of this phase; if crackle persists, revisit the `memory/project_speaker_bringup.md` remaining suspects list.
+
+---
+
+## Phase 4 — Card-to-playback wiring (MVP) ⬜
+
+The product starts working here. Insert card → music plays.
+
+- ⬜ New `playback/` actor. Subscribes to `MSG_RFID_CARD_INSERTED/REMOVED`, `MSG_BTN_*`, `MSG_ENC_*`, `MSG_AUDIO_TRACK_ENDED`, `MSG_AUDIO_POSITION_TICK`.
+- ⬜ Playlist transport state machine: `IDLE`, `PLAYING`, `PAUSED`, `END_OF_PLAYLIST`.
+- ⬜ Honors per-playlist config: `resume_mode` (beginning vs. resume), `auto_advance` (continuous vs. pause-between-tracks).
+- ⬜ Publishes state-save requests on every trigger in AGENTS.md (play, pause, track change, card removal, graceful shutdown).
+- ⬜ Button semantics wired: next, prev (<5 s → previous track; >5 s → restart current), short encoder press (play/pause).
+
+**Exit criterion:** with a pre-associated card, insertion plays the playlist. Pause/resume/skip work. State survives a power cycle (resume mode = resume).
+
+**Hardware needed:** all of the above, plus RFID cards.
+
+---
+
+## Phase 5 — LED feedback ⬜
+
+Add the visual feedback spec from AGENTS.md.
+
+- ⬜ Volume indicator: ring fills proportionally during rotary rotation; 5 s fade after last change.
+- ⬜ Track identity indicator: `led_pattern_for_track(index)` returning `(led, color)` pairs; v1 = N LEDs lit with palette rotating per ring wrap. Keep derivation behind a single function (refactor later).
+- ⬜ Precedence arbiter in `leds/`: volume preempts track indicator. Web mode overrides both.
+- ⬜ Decide the v1 palette (6–8 colors, chosen to look distinct at low WS2812 brightness).
+
+**Exit criterion:** observable behavior matches AGENTS.md spec. Precedence rules correct in all transitions.
+
+---
+
+## Phase 6 — Power management ⬜
+
+Graceful shutdown sequence. Best done with the final assembled board.
+
+- ⬜ `power/` actor consuming encoder long-press events. States: `ON`, `GRACEFUL_SHUTDOWN`, `HARD_SHUTDOWN`.
+- ⬜ On 5 s hold: publish `MSG_SHUTDOWN_GRACEFUL`; `playback/` stops audio and flushes state; `storage/` flushes pending writes; `power/` then asserts KEY line to the DFR1026 for 10 s.
+- ⬜ On 10 s hold: immediate KEY assert (best-effort state flush in the window available).
+- ⬜ Short press on `OFF` state: handled entirely by the power board; firmware just boots fresh.
+
+**Exit criterion:** long-press at any point during playback cleanly shuts down; resume mode picks up where it left off on next boot.
+
+**Hardware needed:** final assembled board with DFR1026 KEY line wired to an ESP32 GPIO.
+
+---
+
+## Phase 7 — Web management mode ⬜
+
+Biggest standalone chunk; split into sub-phases.
+
+### 7a — Mode gate ⬜
+- ⬜ `controls/` detects prev+next held 5 s, publishes `MSG_CHORD_HELD_5S`.
+- ⬜ `webui/` subscribes, publishes `MSG_WEB_MODE_ENTERED`, starts AP.
+- ⬜ `playback/` stops on `MSG_WEB_MODE_ENTERED`.
+- ⬜ `controls/` enters LOCKED substate on `MSG_WEB_MODE_ENTERED`.
+- ⬜ `leds/` switches to blue-pulse animation on `MSG_WEB_MODE_ENTERED`.
+- ⬜ Exit via same chord or `POST /api/exit` both publish `MSG_WEB_MODE_EXITED`; each actor reverses its transition.
+
+### 7b — HTTP server + static UI ⬜
+- ⬜ Bundle SPA assets (vanilla HTML/CSS + minimal JS — no framework) into `EMBED_FILES` or LittleFS partition.
+- ⬜ `esp_http_server` serves static assets and JSON API.
+- ⬜ Captive-portal DNS so phones open the UI on AP connect.
+
+### 7c — JSON API ⬜
+- ⬜ `GET /api/tracks` — list files on SD.
+- ⬜ `POST /api/tracks` — multipart upload, streamed chunk-by-chunk directly to SD to avoid RAM buffering.
+- ⬜ `DELETE /api/tracks/:path`.
+- ⬜ `GET/POST/PATCH/DELETE /api/playlists` and `/api/playlists/:id/tracks`.
+- ⬜ `GET /api/current-card` — UID of currently-inserted card (for "associate" button).
+- ⬜ `POST /api/cards/:uid/playlist` — set association.
+- ⬜ `GET/PATCH /api/playlists/:id/config` — resume/auto-advance flags.
+- ⬜ `POST /api/exit` — the "Done" button; publishes `MSG_WEB_MODE_EXITED`.
+
+### 7d — UI pages ⬜
+- ⬜ Track list with upload button.
+- ⬜ Playlist editor (reorder, add/remove tracks).
+- ⬜ Card association view (highlights current UID).
+- ⬜ Per-playlist config toggles.
+- ⬜ "Done — back to playback" button.
+
+**Exit criterion:** empty SD → fully-configured working mito using only the web UI.
+
+**Risks:** upload throughput if SD writes stall the HTTP server. Plan for an async write queue if synchronous FatFs writes don't keep up.
+
+---
+
+## Phase 8 — USB Mass Storage (deferred) ⬜
+
+- ⬜ Integrate ESP-IDF TinyUSB MSC class.
+- ⬜ Expose SD filesystem over USB on cable connect.
+- ⬜ On disconnect, `storage/` re-runs the file indexer and refreshes `tracks.json`; clean up orphan entries.
+
+**Why deferred:** the web UI is already required for playlist/card ops. MSC is pure bulk-copy convenience.
+
+---
+
+## Dependency graph
+
+```
+Phase 0 ──► Phase 1 ──► Phase 2 ──► Phase 3 ──► Phase 4 (MVP)
+                              │          │           │
+                              │          │           ├──► Phase 5
+                              │          │           │
+                              │          │           ├──► Phase 6 (needs assembled board)
+                              │          │           │
+                              │          └─►─────────┼──► Phase 7
+                              │                      │
+                              └──────────────────────┴──► Phase 8
+```
+
+## Assembly checkpoints
+
+- **Phases 0–5, 7**: possible on DevKitC + breadboard. Incremental as each peripheral is wired.
+- **Phase 6**: requires the assembled board with DFR1026 KEY line wired to an ESP32 GPIO.
+- **Phases 4 and 5 are much more satisfying** with the final hardware but not blocking.
+
+## Open questions logged
+
+These don't block any phase but should be resolved by the end of the corresponding phase:
+
+- **Phase 0**: Server/App/Web fate — delete or archive branch?
+- **Phase 1**: SPI bus pin assignments; confirm RC522 + SD don't collide with the audio GPIOs (5/6/7) or the WS2812 RMT pin.
+- **Phase 3**: bass-crackle open item from the bring-up — validate with caps installed.
+- **Phase 5**: v1 color palette (pick 6–8 visually distinct on low-brightness WS2812).
+- **Phase 7**: upload throughput plan — sync or async write queue.
+
+## Log of significant plan changes
+
+- *(Apr 2026)* — Initial plan written. Architecture chosen as actor-on-FreeRTOS with event bus. SQLite swapped out for JSON + RAM-authoritative state before any code was written.

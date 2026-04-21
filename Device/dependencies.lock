@@ -1,0 +1,21 @@
+dependencies:
+  chmorgan/esp-libhelix-mp3:
+    component_hash: cbb76089dc2c5749f7b470e2e70aedc44c9da519e04eb9a67d4c7ec275229e53
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.1.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.0.3
+  idf:
+    source:
+      type: idf
+    version: 5.5.0
+direct_dependencies:
+- chmorgan/esp-libhelix-mp3
+- idf
+manifest_hash: 8d4c71817827c5ff0877d52cd0f04313b63fd29d7e68c64ab210bbee190094d7
+target: esp32s3
+version: 2.0.0

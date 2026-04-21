@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "WebFetch(domain:components.espressif.com)",
+      "WebFetch(domain:www.elextra.dk)",
+      "WebFetch(domain:www.dfrobot.com)",
+      "Bash(git init *)",
+      "Bash(git add *)",
+      "Bash(git commit -q -m 'Baseline snapshot before local-first pivot *)"
+    ]
+  }
+}
