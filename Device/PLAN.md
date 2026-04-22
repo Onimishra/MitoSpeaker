@@ -53,7 +53,7 @@ Replicate the template for the remaining hardware-facing actors. Order picked du
 
 ---
 
-## Phase 2 — Content model 🟡
+## Phase 2 — Content model ✅
 
 Turn raw storage access into a playback-shaped API inside `storage/`.
 
@@ -67,9 +67,13 @@ Turn raw storage access into a playback-shaped API inside `storage/`.
 - ✅ Temporary `MSG_RFID_CARD_INSERTED` subscription inside `storage/` logs `card UID -> playlist N (name)` or `no binding yet` on every tap. Removed when `playback/` takes over in Phase 4.
 - ✅ Hardware verification: first boot seeded, power-cycle confirmed `(persisted)` (Apr 2026).
 
-### Phase 2b — File indexer ⬜
-- ⬜ Scan `/sdcard/music/` (or wherever uploads land) recursively for `.mp3`; reconcile `tracks.json` (add new, remove missing). Store cached duration if we can read MP3 headers cheaply enough at index time.
-- ⬜ Expose `content_reindex_tracks()` to be called on demand (boot, after USB-MSC disconnect in Phase 8, after web-UI upload in Phase 7).
+### Phase 2b — File indexer ✅
+- ✅ Recursive scan of `/sdcard/music/` for `.mp3` files (case-insensitive extension; depth-capped at 8 to guard against surprises).
+- ✅ Reconciliation: adds new paths to `tracks.json`, drops entries whose files are gone, preserves cached metadata (`duration_ms`, `sample_rate`, `channels`) on still-present entries.
+- ✅ `content_reindex_tracks(&added, &removed)` exposed; called once from `storage_start` after `content_self_test`. Same entry point usable later from webui (Phase 7) and usbmsc (Phase 8).
+- ✅ `track_info_t` + `content_get_track(index)` accessor for the eventual web-UI track listing.
+- ✅ `/sdcard/music/` auto-created on first boot so owners have an obvious drop target when the SD is mounted on a PC.
+- ✅ Hardware verification: two test `.mp3` files in `/sdcard/music/` picked up by the indexer and reflected in `tracks.json` on disk (Apr 2026).
 
 **Exit criterion:** via log inspection and a power-cycle, the self-test confirms persistence works; real cards resolve (or report "no binding yet") in the log.
 
@@ -227,4 +231,5 @@ These don't block any phase but should be resolved by the end of the correspondi
 - *(Apr 2026)* — Phase 1a: storage actor live on SPI2, JSON round-trip self-test verified on real SD card. Added "fresh-docs check" working rule to `Device/AGENTS.md` after hitting FatFs LFN + `f_rename` surprises. `sdkconfig.defaults` introduced with `LFN_HEAP=y` so the setting survives regenerations.
 - *(Apr 2026)* — Phase 1b: controls actor live; buttons, encoder, chord, long-press, NORMAL/LOCKED substates all exercised on hardware. Half-step-per-detent quirk in `iot_knob` handled in-actor via accumulator. Queue-set pattern documented as an acceptable deviation from single-queue actor template when upstream components have their own thread contexts.
 - *(Apr 2026)* — Phase 1c: rfid actor live on SPI3 using `abobija/rc522`. Two MIFARE cards verified standalone. `esp_event_loop_create_default()` now part of platform init so future event-based libraries (Wi-Fi, HTTP server) can share it. Phase 1 fully complete pending one concurrent-integration test once user has a breadboard with shared 3V3 rails.
-- *(Apr 2026)* — Phase 2a: content model landed and verified on hardware. Storage split into actor plumbing + content data model sharing one mutex. Four JSON collections load at boot, save via `MSG_STATE_SAVE_REQUEST`. Boot self-test verifies round-trip across reboots via a sentinel `SelfTest` playlist. Caught and fixed a boot-order bug: subscription has to happen before mutators publish, otherwise their save requests fire into the void. File indexer (2b) deferred until user has .mp3 files on SD. Also added a 3 s `vTaskDelay` at the top of `app_main` for dev ergonomics (USB-CDC reconnect window); remove before shipping.
+- *(Apr 2026)* — Phase 2a: content model landed and verified on hardware. Storage split into actor plumbing + content data model sharing one mutex. Four JSON collections load at boot, save via `MSG_STATE_SAVE_REQUEST`. Boot self-test verifies round-trip across reboots via a sentinel `SelfTest` playlist. Caught and fixed a boot-order bug: subscription has to happen before mutators publish, otherwise their save requests fire into the void. Also added a 3 s `vTaskDelay` at the top of `app_main` for dev ergonomics (USB-CDC reconnect window); remove before shipping.
+- *(Apr 2026)* — Phase 2b: file indexer. Recursive `.mp3` scan of `/sdcard/music/`, depth-capped, case-insensitive extension match. Reconciles with in-RAM `tracks.json`, preserves any cached metadata on surviving entries, saves only if something changed. Synchronous on boot; exit path usable for the web UI / USB-MSC re-index triggers later.

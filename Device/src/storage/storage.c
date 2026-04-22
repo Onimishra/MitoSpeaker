@@ -320,6 +320,10 @@ esp_err_t storage_start(void) {
         set_state(STORAGE_STATE_ERROR);
         return err;
     }
+    // Music dir is where user-uploaded audio files live. Ensure it exists
+    // so owners have an obvious place to drop files when the SD is
+    // mounted on a PC, and so the indexer's opendir doesn't fail on boot.
+    (void)ensure_dir(STORAGE_MOUNT_POINT "/music");
 
     // Subscribe BEFORE content_self_test so its seeding mutators' save
     // requests land in our queue — the task we start at the end of this
@@ -340,6 +344,20 @@ esp_err_t storage_start(void) {
     if (err != ESP_OK) {
         set_state(STORAGE_STATE_ERROR);
         return err;
+    }
+
+    // Reconcile tracks.json with whatever .mp3 files actually live under
+    // /sdcard/music/. Synchronous today (boot blocked for the duration of
+    // the scan); if this turns out to be slow on real collections we can
+    // move it to a one-shot task in the future.
+    int added = 0, removed = 0;
+    err = content_reindex_tracks(&added, &removed);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "reindex tracks: %s", esp_err_to_name(err));
+    } else if (added || removed) {
+        ESP_LOGI(TAG, "reindex: +%d -%d tracks", added, removed);
+    } else {
+        ESP_LOGI(TAG, "reindex: no changes");
     }
 
     set_state(STORAGE_STATE_READY);

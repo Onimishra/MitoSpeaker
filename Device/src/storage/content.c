@@ -23,20 +23,29 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #define SD_MOUNT            "/sdcard"
 #define CONTENT_DIR         SD_MOUNT "/mito"
+#define MUSIC_DIR           SD_MOUNT "/music"
 #define PLAYLISTS_PATH      CONTENT_DIR "/playlists.json"
 #define CARDS_PATH          CONTENT_DIR "/cards.json"
 #define TRACKS_PATH         CONTENT_DIR "/tracks.json"
 #define STATE_PATH          CONTENT_DIR "/state.json"
 
 #define SCHEMA_VERSION      1
+
+// Cap recursion during SD scans so a pathological symlink loop or
+// surprisingly deep user structure can't blow the stack or run forever.
+#define MUSIC_SCAN_MAX_DEPTH 8
 
 static const char *TAG = "content";
 
@@ -68,6 +77,9 @@ static size_t             s_card_count, s_card_capacity;
 
 static playback_state_t  *s_states;
 static size_t             s_state_count, s_state_capacity;
+
+static track_info_t      *s_tracks;
+static size_t             s_track_count, s_track_capacity;
 
 // ---- helpers ----
 
@@ -203,6 +215,36 @@ static void load_cards(void) {
     cJSON_Delete(root);
 }
 
+static void load_tracks(void) {
+    cJSON *root = read_json_file(TRACKS_PATH);
+    if (!root) return;
+
+    cJSON *arr = cJSON_GetObjectItem(root, "tracks");
+    if (!cJSON_IsArray(arr)) { cJSON_Delete(root); return; }
+
+    cJSON *item;
+    cJSON_ArrayForEach(item, arr) {
+        cJSON *path = cJSON_GetObjectItem(item, "path");
+        if (!cJSON_IsString(path)) continue;
+
+        s_tracks = grow(s_tracks, sizeof(track_info_t),
+                        s_track_count, &s_track_capacity);
+        if (!s_tracks) { cJSON_Delete(root); return; }
+
+        track_info_t *t = &s_tracks[s_track_count++];
+        memset(t, 0, sizeof(*t));
+        strncpy(t->path, path->valuestring, sizeof(t->path) - 1);
+
+        cJSON *d = cJSON_GetObjectItem(item, "duration_ms");
+        cJSON *r = cJSON_GetObjectItem(item, "sample_rate");
+        cJSON *c = cJSON_GetObjectItem(item, "channels");
+        if (cJSON_IsNumber(d)) t->duration_ms = (uint32_t)d->valuedouble;
+        if (cJSON_IsNumber(r)) t->sample_rate = (uint32_t)r->valuedouble;
+        if (cJSON_IsNumber(c)) t->channels    = (uint8_t)c->valueint;
+    }
+    cJSON_Delete(root);
+}
+
 static void load_states(void) {
     cJSON *root = read_json_file(STATE_PATH);
     if (!root) return;
@@ -313,11 +355,28 @@ static esp_err_t save_states_locked(void) {
     return err;
 }
 
-static esp_err_t save_tracks_empty(void) {
-    // Phase 2b will populate this via the file indexer. For now, write an
-    // empty-but-valid file so the shape is established from boot 1.
-    const char *empty = "{\"version\":1,\"tracks\":[]}";
-    return storage_write_atomic(TRACKS_PATH, empty, strlen(empty));
+static esp_err_t save_tracks_locked(void) {
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return ESP_ERR_NO_MEM;
+    cJSON_AddNumberToObject(root, "version", SCHEMA_VERSION);
+    cJSON *arr = cJSON_AddArrayToObject(root, "tracks");
+
+    for (size_t i = 0; i < s_track_count; i++) {
+        track_info_t *t = &s_tracks[i];
+        cJSON *item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "path", t->path);
+        if (t->duration_ms) cJSON_AddNumberToObject(item, "duration_ms", t->duration_ms);
+        if (t->sample_rate) cJSON_AddNumberToObject(item, "sample_rate", t->sample_rate);
+        if (t->channels)    cJSON_AddNumberToObject(item, "channels",    t->channels);
+        cJSON_AddItemToArray(arr, item);
+    }
+
+    char *text = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!text) return ESP_ERR_NO_MEM;
+    esp_err_t err = storage_write_atomic(TRACKS_PATH, text, strlen(text));
+    free(text);
+    return err;
 }
 
 // ---- lifecycle ----
@@ -328,20 +387,20 @@ esp_err_t content_init(void) {
 
     load_playlists();
     load_cards();
+    load_tracks();
     load_states();
-    // tracks.json load deferred to Phase 2b.
 
     // Ensure each file exists on disk with valid empty shape if it didn't
     // parse (so inspecting the SD on a PC shows sane scaffolding even
     // before any mutations happen).
     if (s_playlist_count == 0) save_playlists_locked();
     if (s_card_count     == 0) save_cards_locked();
+    if (s_track_count    == 0) save_tracks_locked();
     if (s_state_count    == 0) save_states_locked();
-    save_tracks_empty();
 
-    ESP_LOGI(TAG, "loaded: playlists=%u cards=%u states=%u",
+    ESP_LOGI(TAG, "loaded: playlists=%u cards=%u tracks=%u states=%u",
              (unsigned)s_playlist_count, (unsigned)s_card_count,
-             (unsigned)s_state_count);
+             (unsigned)s_track_count,    (unsigned)s_state_count);
     return ESP_OK;
 }
 
@@ -352,7 +411,7 @@ esp_err_t content_save_collection(content_collection_t c) {
         case CONTENT_COLL_PLAYLISTS: err = save_playlists_locked(); break;
         case CONTENT_COLL_CARDS:     err = save_cards_locked();     break;
         case CONTENT_COLL_STATE:     err = save_states_locked();    break;
-        case CONTENT_COLL_TRACKS:    err = save_tracks_empty();     break;
+        case CONTENT_COLL_TRACKS:    err = save_tracks_locked();    break;
         default: err = ESP_ERR_INVALID_ARG; break;
     }
     xSemaphoreGive(s_mutex);
@@ -443,9 +502,22 @@ void content_get_counts(uint16_t *playlists, uint16_t *cards,
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     if (playlists) *playlists = (uint16_t)s_playlist_count;
     if (cards)     *cards     = (uint16_t)s_card_count;
-    if (tracks)    *tracks    = 0;  // Phase 2b
+    if (tracks)    *tracks    = (uint16_t)s_track_count;
     if (states)    *states    = (uint16_t)s_state_count;
     xSemaphoreGive(s_mutex);
+}
+
+esp_err_t content_get_track(uint16_t index, track_info_t *out) {
+    if (!out) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    esp_err_t err = ESP_OK;
+    if (index >= s_track_count) {
+        err = ESP_ERR_NOT_FOUND;
+    } else {
+        *out = s_tracks[index];
+    }
+    xSemaphoreGive(s_mutex);
+    return err;
 }
 
 // ---- mutators ----
@@ -519,6 +591,120 @@ esp_err_t content_bind_card(const uint8_t *uid, uint8_t uid_len, uint16_t playli
 
     request_save(CONTENT_COLL_CARDS);
     return ESP_OK;
+}
+
+// ---- file indexer (Phase 2b) ----
+
+static bool has_mp3_extension(const char *name) {
+    size_t n = strlen(name);
+    return n >= 4 && strcasecmp(name + n - 4, ".mp3") == 0;
+}
+
+// Returns index of `path` in s_tracks, or -1 if not found. Caller holds mutex.
+static int find_track_locked(const char *path) {
+    for (size_t i = 0; i < s_track_count; i++) {
+        if (strcmp(s_tracks[i].path, path) == 0) return (int)i;
+    }
+    return -1;
+}
+
+// Per-path marker array used during reconciliation: 1 = still present on
+// disk, 0 = missing. Size matches s_track_count at scan start.
+static void track_insert_locked(const char *path) {
+    s_tracks = grow(s_tracks, sizeof(track_info_t),
+                    s_track_count, &s_track_capacity);
+    if (!s_tracks) return;
+    track_info_t *t = &s_tracks[s_track_count++];
+    memset(t, 0, sizeof(*t));
+    strncpy(t->path, path, sizeof(t->path) - 1);
+}
+
+// Compact s_tracks in place: remove entries whose corresponding `seen[]`
+// byte is 0. Caller holds mutex.
+static int track_compact_locked(const uint8_t *seen, size_t seen_len) {
+    int removed = 0;
+    size_t w = 0;
+    for (size_t r = 0; r < s_track_count; r++) {
+        if (r < seen_len && !seen[r]) {
+            removed++;
+            continue;
+        }
+        if (w != r) s_tracks[w] = s_tracks[r];
+        w++;
+    }
+    s_track_count = w;
+    return removed;
+}
+
+// Recursively walk `dir`, adding any .mp3 file encountered to the in-RAM
+// track list (skipping already-known paths) and marking survivors in `seen`.
+// `seen_len` is the track_count at the start of reindex; indices >= that
+// belong to newly-added entries and don't need marking.
+//
+// Mutex is held throughout by the caller. Depth is bounded to guard against
+// pathological symlink loops or surprises in user layout.
+static void scan_dir_locked(const char *dir, int depth,
+                            uint8_t *seen, size_t seen_len,
+                            int *added) {
+    if (depth > MUSIC_SCAN_MAX_DEPTH) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+
+    struct dirent *entry;
+    char full[CONTENT_MAX_PATH_LEN];
+    while ((entry = readdir(d)) != NULL) {
+        if (entry->d_name[0] == '.') continue;  // skip . / .. / dotfiles
+
+        int n = snprintf(full, sizeof(full), "%s/%s", dir, entry->d_name);
+        if (n < 0 || (size_t)n >= sizeof(full)) continue;  // path too long
+
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+
+        if (S_ISDIR(st.st_mode)) {
+            scan_dir_locked(full, depth + 1, seen, seen_len, added);
+            continue;
+        }
+        if (!S_ISREG(st.st_mode))       continue;
+        if (!has_mp3_extension(full))   continue;
+
+        int existing = find_track_locked(full);
+        if (existing >= 0) {
+            if ((size_t)existing < seen_len) seen[existing] = 1;
+        } else {
+            track_insert_locked(full);
+            (*added)++;
+        }
+    }
+    closedir(d);
+}
+
+esp_err_t content_reindex_tracks(int *out_added, int *out_removed) {
+    int added = 0;
+    int removed = 0;
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+
+    size_t seen_len = s_track_count;
+    uint8_t *seen = seen_len ? calloc(seen_len, 1) : NULL;
+    if (seen_len && !seen) {
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_NO_MEM;
+    }
+
+    scan_dir_locked(MUSIC_DIR, 0, seen, seen_len, &added);
+    removed = track_compact_locked(seen, seen_len);
+    free(seen);
+
+    bool changed = (added > 0) || (removed > 0);
+    esp_err_t err = ESP_OK;
+    if (changed) err = save_tracks_locked();
+
+    xSemaphoreGive(s_mutex);
+
+    if (out_added)   *out_added   = added;
+    if (out_removed) *out_removed = removed;
+    return err;
 }
 
 esp_err_t content_set_playback_state(uint16_t id, uint16_t track_index,

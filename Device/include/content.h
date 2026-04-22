@@ -37,6 +37,17 @@ typedef struct {
     uint32_t          updated_at_unix;  // epoch seconds (best-effort)
 } playback_state_t;
 
+// Cached metadata for one audio file on the SD. Path is the canonical key
+// (case preserved as FatFs returned it). duration_ms / sample_rate / channels
+// are 0 until a consumer (playback, web UI probe, decoder) populates them —
+// the indexer only fills in `path`.
+typedef struct {
+    char     path[CONTENT_MAX_PATH_LEN];
+    uint32_t duration_ms;
+    uint32_t sample_rate;
+    uint8_t  channels;
+} track_info_t;
+
 // --- collection identifiers (for MSG_STATE_SAVE_REQUEST dispatch) ---
 
 typedef enum {
@@ -82,6 +93,21 @@ esp_err_t content_get_playback_state(uint16_t playlist_id, playback_state_t *out
 // Stats for diagnostic logging / self-tests.
 void content_get_counts(uint16_t *playlists, uint16_t *cards,
                         uint16_t *tracks,    uint16_t *states);
+
+// Iterate the track index. Returns ESP_ERR_NOT_FOUND when `index` is past
+// the end. Intended for the web UI track listing; playback goes through
+// playlists, not this.
+esp_err_t content_get_track(uint16_t index, track_info_t *out);
+
+// Scan the SD music directory for .mp3 files and reconcile tracks.json:
+// add new paths that weren't there before, remove entries whose files no
+// longer exist. Writes tracks.json atomically if anything changed and
+// returns the number of added+removed entries via *out_changed.
+//
+// Called at boot from the storage actor; also called later from the web
+// UI (Phase 7) and USB-MSC (Phase 8) when the SD contents may have changed
+// under us.
+esp_err_t content_reindex_tracks(int *out_added, int *out_removed);
 
 // --- mutators ---
 //
