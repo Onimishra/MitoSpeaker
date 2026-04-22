@@ -1,0 +1,244 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 1020" font-family="Helvetica, Arial, sans-serif" font-size="12">
+  <style>
+    .module { fill: #f7f7f7; stroke: #333; stroke-width: 1.5; }
+    .title { font-weight: bold; font-size: 14px; }
+    .pin { font-size: 11px; fill: #222; }
+    .wire { stroke: #333; stroke-width: 1.2; fill: none; }
+    .power-pos { stroke: #c33; stroke-width: 1.6; fill: none; }
+    .power-gnd { stroke: #333; stroke-width: 1.4; fill: none; stroke-dasharray: 4,2; }
+    .wire-label { font-size: 10px; fill: #555; }
+    .note { font-size: 10px; fill: #666; font-style: italic; }
+  </style>
+
+  <text x="20" y="30" class="title" font-size="18">Mito Mini Player — Connection Schematic (proposed)</text>
+  <text x="20" y="50" class="note">Logical connection diagram, not a PCB layout. GPIO picks for SPI2/SPI3/buttons/encoder are proposals — confirm before fab.</text>
+
+  <!-- USB-C -->
+  <g transform="translate(40, 90)">
+    <rect class="module" width="140" height="90" rx="4"/>
+    <text x="70" y="20" text-anchor="middle" class="title">USB-C input</text>
+    <text x="10" y="45" class="pin">VBUS (+5 V)</text>
+    <text x="10" y="62" class="pin">GND</text>
+    <text x="10" y="79" class="note">Power-only; 5.1 kΩ CC pulldowns req.</text>
+  </g>
+
+  <!-- DFR1026 -->
+  <g transform="translate(230, 90)">
+    <rect class="module" width="200" height="160" rx="4"/>
+    <text x="100" y="20" text-anchor="middle" class="title">DFR1026</text>
+    <text x="100" y="36" text-anchor="middle" class="note">1S LiPo charger + 5 V boost</text>
+    <text x="10" y="62" class="pin">USB-IN  ← VBUS / GND</text>
+    <text x="10" y="82" class="pin">BAT+ / BAT−  ↔ LiPo</text>
+    <text x="10" y="102" class="pin">5V OUT / GND  →</text>
+    <text x="10" y="122" class="pin">KEY  → latch button</text>
+    <text x="10" y="145" class="note">Output: 5 V class, KEY-controlled.</text>
+  </g>
+
+  <!-- LiPo -->
+  <g transform="translate(480, 90)">
+    <rect class="module" width="160" height="90" rx="4"/>
+    <text x="80" y="20" text-anchor="middle" class="title">1S LiPo</text>
+    <text x="80" y="38" text-anchor="middle" class="note">2000–3000 mAh, protected</text>
+    <text x="10" y="62" class="pin">BAT+</text>
+    <text x="10" y="79" class="pin">BAT−</text>
+  </g>
+
+  <!-- Power / latch button -->
+  <g transform="translate(230, 280)">
+    <rect class="module" width="200" height="58" rx="4"/>
+    <text x="100" y="20" text-anchor="middle" class="title">Power button (latch)</text>
+    <text x="100" y="40" text-anchor="middle" class="pin">DFR1026 KEY ↔ GND</text>
+  </g>
+
+  <!-- ESP32-S3 DevKitC -->
+  <g transform="translate(500, 310)">
+    <rect class="module" width="260" height="480" rx="4"/>
+    <text x="130" y="22" text-anchor="middle" class="title">ESP32-S3 DevKitC-1</text>
+    <text x="130" y="38" text-anchor="middle" class="note">onboard WS2812 on GPIO 48</text>
+
+    <!-- left side: power + user input -->
+    <text x="10" y="65" class="pin">5V (VIN)   ←</text>
+    <text x="10" y="80" class="pin">3V3 (out)  →</text>
+    <text x="10" y="95" class="pin">GND        ↔</text>
+
+    <text x="10" y="125" class="pin">GPIO1  ↔ BTN1</text>
+    <text x="10" y="142" class="pin">GPIO2  ↔ BTN2 / PWR-sense</text>
+    <text x="10" y="159" class="pin">GPIO4  ↔ ENC A</text>
+    <text x="10" y="176" class="pin">GPIO14 ↔ ENC B</text>
+    <text x="10" y="193" class="pin">GPIO21 ↔ ENC SW</text>
+
+    <!-- right side: I2S (locked) -->
+    <text x="250" y="65"  class="pin" text-anchor="end">GPIO5  BCLK →</text>
+    <text x="250" y="80"  class="pin" text-anchor="end">GPIO6  LRC  →</text>
+    <text x="250" y="95"  class="pin" text-anchor="end">GPIO7  DIN  →</text>
+    <text x="250" y="112" class="note" text-anchor="end">(locked by bring-up)</text>
+
+    <!-- SPI2 -->
+    <text x="250" y="140" class="pin" text-anchor="end">GPIO11 SPI2 MOSI →</text>
+    <text x="250" y="155" class="pin" text-anchor="end">GPIO12 SPI2 SCK  →</text>
+    <text x="250" y="170" class="pin" text-anchor="end">GPIO13 SPI2 MISO ←</text>
+    <text x="250" y="185" class="pin" text-anchor="end">GPIO10 SD CS     →</text>
+
+    <!-- SPI3 -->
+    <text x="250" y="215" class="pin" text-anchor="end">GPIO15 SPI3 MOSI →</text>
+    <text x="250" y="230" class="pin" text-anchor="end">GPIO17 SPI3 SCK  →</text>
+    <text x="250" y="245" class="pin" text-anchor="end">GPIO16 SPI3 MISO ←</text>
+    <text x="250" y="260" class="pin" text-anchor="end">GPIO18 RC522 CS  →</text>
+    <text x="250" y="275" class="pin" text-anchor="end">GPIO8  RC522 RST →</text>
+    <text x="250" y="290" class="pin" text-anchor="end">GPIO9  RC522 IRQ ←</text>
+
+    <text x="130" y="460" text-anchor="middle" class="note">Avoid: GPIO 0/3/45/46 (strap), 19/20 (USB), 26–32 (flash)</text>
+  </g>
+
+  <!-- MAX98357A -->
+  <g transform="translate(900, 310)">
+    <rect class="module" width="230" height="250" rx="4"/>
+    <text x="115" y="22" text-anchor="middle" class="title">MAX98357A</text>
+    <text x="115" y="38" text-anchor="middle" class="note">I2S mono class-D amp</text>
+    <text x="10" y="65"  class="pin">VIN (+5 V)   ←</text>
+    <text x="10" y="80"  class="pin">GND</text>
+    <text x="10" y="102" class="pin">BCLK ← GPIO5</text>
+    <text x="10" y="117" class="pin">LRC  ← GPIO6</text>
+    <text x="10" y="132" class="pin">DIN  ← GPIO7</text>
+    <text x="10" y="155" class="pin">GAIN → VIN   (3 dB)</text>
+    <text x="10" y="170" class="pin">SD   → VIN   (L-ch always-on)</text>
+    <text x="10" y="195" class="pin">SPK+ / SPK−  →</text>
+    <text x="10" y="222" class="note">Local decoupling at VIN/GND:</text>
+    <text x="10" y="237" class="note">470 µF electrolytic ∥ 100 nF ceramic,</text>
+    <text x="10" y="250" class="note">as close to amp pins as possible.</text>
+  </g>
+
+  <!-- Speaker -->
+  <g transform="translate(1180, 380)">
+    <rect class="module" width="180" height="80" rx="4"/>
+    <text x="90" y="20" text-anchor="middle" class="title">Speaker</text>
+    <text x="90" y="40" text-anchor="middle" class="note">4 Ω / 3 W, enclosed</text>
+    <text x="10" y="65" class="pin">SPK+ / SPK−</text>
+  </g>
+
+  <!-- microSD breakout -->
+  <g transform="translate(60, 610)">
+    <rect class="module" width="200" height="150" rx="4"/>
+    <text x="100" y="22" text-anchor="middle" class="title">microSD breakout</text>
+    <text x="100" y="38" text-anchor="middle" class="note">SPI2, 3.3 V native</text>
+    <text x="10" y="65"  class="pin">VCC  ← 3V3</text>
+    <text x="10" y="82"  class="pin">GND</text>
+    <text x="10" y="102" class="pin">MOSI ← GPIO11</text>
+    <text x="10" y="119" class="pin">MISO → GPIO13</text>
+    <text x="10" y="136" class="pin">SCK  ← GPIO12</text>
+  </g>
+  <text x="160" y="775" class="pin">CS ← GPIO10</text>
+
+  <!-- RC522 -->
+  <g transform="translate(290, 610)">
+    <rect class="module" width="200" height="180" rx="4"/>
+    <text x="100" y="22" text-anchor="middle" class="title">RC522 RFID</text>
+    <text x="100" y="38" text-anchor="middle" class="note">SPI3</text>
+    <text x="10" y="65"  class="pin">3V3 / GND</text>
+    <text x="10" y="85"  class="pin">MOSI   ← GPIO15</text>
+    <text x="10" y="102" class="pin">MISO   → GPIO16</text>
+    <text x="10" y="119" class="pin">SCK    ← GPIO17</text>
+    <text x="10" y="136" class="pin">SDA/CS ← GPIO18</text>
+    <text x="10" y="153" class="pin">RST    ← GPIO8</text>
+    <text x="10" y="170" class="pin">IRQ    → GPIO9</text>
+  </g>
+
+  <!-- Rotary encoder -->
+  <g transform="translate(900, 610)">
+    <rect class="module" width="220" height="140" rx="4"/>
+    <text x="110" y="22" text-anchor="middle" class="title">Rotary encoder (EC11)</text>
+    <text x="10" y="55"  class="pin">A  → GPIO4</text>
+    <text x="10" y="72"  class="pin">B  → GPIO14</text>
+    <text x="10" y="89"  class="pin">C  → GND</text>
+    <text x="10" y="106" class="pin">SW → GPIO21, GND</text>
+    <text x="10" y="128" class="note">ESP32 internal pull-ups; active-low</text>
+  </g>
+
+  <!-- Buttons -->
+  <g transform="translate(1150, 610)">
+    <rect class="module" width="210" height="140" rx="4"/>
+    <text x="105" y="22" text-anchor="middle" class="title">Pushbuttons ×2</text>
+    <text x="10" y="55"  class="pin">BTN1 ↔ GPIO1, GND</text>
+    <text x="10" y="72"  class="pin">BTN2 ↔ GPIO2, GND</text>
+    <text x="10" y="95"  class="note">Internal pull-up, active-low</text>
+    <text x="10" y="110" class="note">(BTN2 may also wire to DFR1026 KEY</text>
+    <text x="10" y="124" class="note">for power-on sense; validate first.)</text>
+  </g>
+
+  <!-- ======================= WIRES ======================= -->
+
+  <!-- USB-C -> DFR1026 -->
+  <path class="power-pos" d="M 180 120 L 230 120"/>
+  <text x="185" y="114" class="wire-label" fill="#c33">+5 V</text>
+  <path class="power-gnd" d="M 180 142 L 230 142"/>
+  <text x="185" y="158" class="wire-label">GND</text>
+
+  <!-- DFR1026 <-> LiPo -->
+  <path class="wire" d="M 430 165 L 480 165"/>
+  <text x="432" y="160" class="wire-label">BAT+ / BAT−</text>
+
+  <!-- DFR1026 KEY -> power button -->
+  <path class="wire" d="M 320 250 L 320 280"/>
+  <text x="324" y="270" class="wire-label">KEY</text>
+
+  <!-- DFR1026 5V -> ESP32 VIN -->
+  <path class="power-pos" d="M 430 195 L 470 195 L 470 375 L 500 375"/>
+  <text x="440" y="370" class="wire-label" fill="#c33">+5 V → ESP32 VIN</text>
+  <path class="power-gnd" d="M 430 215 L 460 215 L 460 390 L 500 390"/>
+
+  <!-- DFR1026 5V -> MAX98357A VIN (long rail) -->
+  <path class="power-pos" d="M 430 195 L 470 195 L 470 285 L 880 285 L 880 375 L 900 375"/>
+  <text x="650" y="280" class="wire-label" fill="#c33">+5 V → amp VIN (470 µF ∥ 100 nF local)</text>
+
+  <!-- I2S ESP32 -> MAX98357A -->
+  <path class="wire" d="M 760 375 L 900 412"/>
+  <path class="wire" d="M 760 390 L 900 427"/>
+  <path class="wire" d="M 760 405 L 900 442"/>
+  <text x="775" y="370" class="wire-label">I2S: BCLK / LRC / DIN</text>
+
+  <!-- MAX98357A -> speaker -->
+  <path class="wire" d="M 1130 505 L 1180 420"/>
+  <text x="1140" y="470" class="wire-label">SPK+ / SPK−</text>
+
+  <!-- ESP32 SPI2 -> microSD -->
+  <path class="wire" d="M 500 450 L 450 450 L 450 660 L 260 660"/>
+  <text x="290" y="655" class="wire-label">SPI2 bus + CS + 3V3/GND</text>
+
+  <!-- ESP32 SPI3 -> RC522 -->
+  <path class="wire" d="M 500 525 L 485 525 L 485 675 L 490 675"/>
+  <text x="395" y="555" class="wire-label">SPI3 bus + CS + RST + IRQ + 3V3/GND</text>
+
+  <!-- ESP32 encoder -->
+  <path class="wire" d="M 760 465 L 810 465 L 810 660 L 900 660"/>
+  <text x="815" y="655" class="wire-label">A / B / SW / GND</text>
+
+  <!-- ESP32 buttons -->
+  <path class="wire" d="M 760 435 L 830 435 L 830 650 L 1150 650"/>
+  <text x="900" y="645" class="wire-label">BTN1 / BTN2 / GND</text>
+
+  <!-- ======================= LEGEND ======================= -->
+  <g transform="translate(40, 820)">
+    <text x="0" y="0" class="title">Legend</text>
+    <line x1="0" y1="20" x2="40" y2="20" class="power-pos"/>
+    <text x="50" y="24" class="pin">+5 V / +3.3 V rail</text>
+    <line x1="0" y1="40" x2="40" y2="40" class="power-gnd"/>
+    <text x="50" y="44" class="pin">GND</text>
+    <line x1="0" y1="60" x2="40" y2="60" class="wire"/>
+    <text x="50" y="64" class="pin">Signal</text>
+  </g>
+
+  <!-- ======================= CAVEATS ======================= -->
+  <g transform="translate(230, 810)">
+    <rect width="1130" height="200" fill="#fffbe6" stroke="#d4a017" rx="4"/>
+    <text x="15" y="22" class="title">Caveats &amp; open decisions</text>
+    <text x="15" y="44"  class="pin">• GPIO picks for SPI2/SPI3, buttons, and encoder are <tspan font-style="italic">proposals</tspan>. PLAN.md Phase 1 flags: verify no collision with GPIO 5/6/7 (I2S) or GPIO 48 (WS2812 RMT).</text>
+    <text x="15" y="62"  class="pin">• Strapping pins avoided: GPIO 0, 3, 45, 46. USB-DM/DP (19, 20) reserved. Flash pins 26–32 and PSRAM pins 33–37 unused here.</text>
+    <text x="15" y="80"  class="pin">• MAX98357A: SD → VIN (left-channel always-on); GAIN → VIN (3 dB for digital headroom). From Apr 2026 bring-up findings.</text>
+    <text x="15" y="98"  class="pin">• MANDATORY: 470 µF electrolytic (≥6.3 V) ∥ 100 nF ceramic at the amp's VIN/GND, as close to the pins as possible. Prevents bass-crackle rail sag.</text>
+    <text x="15" y="116" class="pin">• DFR1026 KEY behavior is board-revision-dependent — validate latch / charge-discharge transition logic before enclosure cutouts are finalized.</text>
+    <text x="15" y="134" class="pin">• USB-C power-only: add 5.1 kΩ pulldowns on CC1/CC2 if not already on the DFR1026 input (verify on the actual module).</text>
+    <text x="15" y="152" class="pin">• BTN2 may optionally wire to DFR1026 KEY in addition to GPIO 2 so the same physical button both powers on and reports press events.</text>
+    <text x="15" y="170" class="pin">• This is a connection schematic. PCB copper routing, trace widths, ground pours, ESD protection, and component placement are NOT shown — use KiCad for that.</text>
+    <text x="15" y="188" class="pin">• Decoupling caps on every 3V3 IC power pin (100 nF local) are assumed and not drawn individually.</text>
+  </g>
+</svg>

@@ -124,6 +124,29 @@ The firmware is built as a set of **actor-shaped modules on FreeRTOS**, communic
 
 The phased implementation plan and current status live in [`PLAN.md`](PLAN.md). Update status markers there as work progresses.
 
+## Working rules
+
+### Fresh-docs check before introducing a new library or peripheral
+
+Before using any library, driver, component, or peripheral API that we haven't already validated in this codebase, fetch current documentation and at least one working example first. Work from a verified baseline, not stale memory.
+
+**Applies to:**
+- ESP-IDF components we haven't used yet (`sdmmc`, `esp_http_client`, `tinyusb`, MP3/AAC decoders, etc.).
+- Third-party components via the IDF Component Manager.
+- Peripheral drivers whose APIs have had breaking revisions across ESP-IDF versions (I2S, LED strip, RMT, SPI, SDSPI all qualify).
+
+**What to confirm:**
+- The exact call surface (function signatures, required headers, init sequence).
+- Default Kconfig values that change behavior — especially silent defaults. *Motivating example:* `CONFIG_FATFS_LFN_NONE=y` is ESP-IDF's default, which breaks any filename with a 4-char extension or multiple dots. We learned this the hard way while bringing up `storage/`.
+- Common pitfalls from recent issues / the library's commit log.
+- The minimum `REQUIRES` / component name for CMake.
+
+**Skip the check** for patterns already proven in this repo (the actor template, the two-task streaming audio pipeline from the speaker bring-up, the atomic-rename write helper). Those are recorded in `ARCHITECTURE.md` and memory.
+
+**Record anything non-obvious** as a short comment at the call site so the next reader doesn't have to rediscover it. If the finding is broadly relevant (not just one call), also note it here or in the relevant memory file.
+
+Tools: WebFetch for specific doc pages, WebSearch for current URLs and issue discussions, plus the [ESP Component Registry](https://components.espressif.com/) for dependency names/versions.
+
 ## Firmware Principles
 
 1. **Local-first reliability.** Playback must work with no network, no PC, no external service. Network/USB modes are owner-initiated, not always-on.

@@ -17,6 +17,7 @@
 
 #include "bus.h"
 #include "messages.h"
+#include "pins.h"
 
 #include "esp_err.h"
 #include "esp_log.h"
@@ -28,9 +29,9 @@
 
 // --------------------------- configuration ---------------------------
 
-// ESP32-S3-DevKitC-1 has a single on-board WS2812 on GPIO 48.
-// Final product will use an external ring — GPIO TBD when enclosure is designed.
-#define LEDS_GPIO            48
+// Pin comes from include/pins.h. DevKitC-1 has a single on-board WS2812;
+// final external ring will have more, update LEDS_COUNT when wired.
+#define LEDS_GPIO            PIN_LEDS
 #define LEDS_COUNT           1
 
 #define LEDS_QUEUE_DEPTH     8

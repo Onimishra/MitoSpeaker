@@ -1,13 +1,12 @@
 // main.c — firmware entry. Owns only the startup sequence; every subsystem
 // of substance lives in its own actor.
-//
-// Phase 0 boot: bring up the bus, start the LEDs actor, fire a test message
-// so we can visually confirm the architecture round-trips end-to-end.
 
 #include "bus.h"
 #include "leds.h"
 #include "messages.h"
+#include "storage.h"
 
+#include "esp_err.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -18,15 +17,26 @@ void app_main(void) {
     ESP_LOGI(TAG, "Mito firmware booting");
 
     bus_init();
+
+    // leds first: needed for error indication if later startups fail.
     ESP_ERROR_CHECK(leds_start());
 
-    // Smoke test: publish MSG_TEST_BLINK; the leds actor should flash the
-    // on-board WS2812 green three times. This proves bus + actor + task are
-    // wired correctly.
+    // storage is best-effort at boot — if the SD card is missing or wiring is
+    // wrong, we log loudly and continue so the user can at least see LED
+    // feedback and diagnose. Audio and playback won't work without it, but
+    // that's the right level of degradation (not a boot loop).
+    esp_err_t storage_err = storage_start();
+    if (storage_err != ESP_OK) {
+        ESP_LOGE(TAG, "storage_start failed: %s — continuing without SD",
+                 esp_err_to_name(storage_err));
+    }
+
+    // Phase 0 smoke test stays in for now: confirms bus + leds are alive.
     vTaskDelay(pdMS_TO_TICKS(500));
     msg_t m = { .kind = MSG_TEST_BLINK };
     bus_publish(&m);
 
-    ESP_LOGI(TAG, "Phase 0 boot complete; main idle");
-    // Future phases: add storage_start(), rfid_start(), controls_start(), etc.
+    ESP_LOGI(TAG, "Phase 1 boot complete; main idle");
+    // Future: rfid_start(), controls_start(), audio_start(), playback_start(),
+    // power_start(), webui_start_lazy() added as each phase lands.
 }

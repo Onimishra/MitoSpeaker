@@ -1,0 +1,32 @@
+// pins.h — centralized GPIO assignments for the whole firmware.
+//
+// Change pins here, not inside individual modules. Keeps conflicts visible at
+// a glance and makes the final hardware wiring a single file to review.
+//
+// ESP32-S3-DevKitC-1 constraints already accounted for:
+//   - strapping pins (0, 3, 45, 46) avoided for digital I/O
+//   - USB-JTAG (19, 20) reserved
+//   - flash/PSRAM (26–32 / 33–37 on octal) reserved
+//   - UART0 console (43, 44) reserved
+#pragma once
+
+// -------- LED ring (WS2812, RMT-driven) --------
+// GPIO 48 = DevKitC-1's on-board WS2812. Final ring on the enclosure will
+// move to a different pin; update here when wiring is decided.
+#define PIN_LEDS                 48
+
+// -------- SD card (SPI2 / HSPI) --------
+#define PIN_SD_CS                10
+#define PIN_SD_MOSI              11
+#define PIN_SD_SCLK              12
+#define PIN_SD_MISO              13
+
+// -------- I2S audio (validated Apr 2026 during the speaker bring-up) --------
+#define PIN_I2S_BCLK              5
+#define PIN_I2S_LRC               6
+#define PIN_I2S_DIN               7
+
+// -------- Pins to be claimed by later phases --------
+// RFID   (SPI3, Phase 1): CS, MOSI, SCLK, MISO — add when wiring decided.
+// Controls (Phase 1): BTN_NEXT, BTN_PREV, ENC_A, ENC_B, ENC_BTN.
+// Power  (Phase 6): KEY line to DFR1026.

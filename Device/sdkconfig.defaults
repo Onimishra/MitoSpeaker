@@ -1,0 +1,8 @@
+# Project-level sdkconfig overrides. Applied on top of board defaults.
+#
+# Enable FatFs long-filename support. Mito's on-SD state files use names like
+# `playlists.json` (4-char extension) and user-uploaded music filenames
+# regularly exceed the 8.3 limit. Without LFN, fopen() returns EINVAL on
+# every path that doesn't conform to 8.3. Non-negotiable for this product.
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255

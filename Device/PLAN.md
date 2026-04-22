@@ -33,17 +33,18 @@ Clear dead code. Land the architectural foundation (bus + template actor + first
 
 ---
 
-## Phase 1 — Foundation actors ⬜
+## Phase 1 — Foundation actors 🟡
 
-Replicate the template for the remaining hardware-facing actors. Order within the phase doesn't matter — pick whichever hardware is wired.
+Replicate the template for the remaining hardware-facing actors. Order picked during implementation: storage → controls → rfid (biggest-risk first).
 
-- ⬜ `storage/` — mount SD over SPI2, load `/mito/*.json` into RAM structs, expose read accessors + `storage_write_atomic()`. Create default empty JSONs on first boot. Subscribe to save-request messages.
-- ⬜ `rfid/` — RC522 on SPI3. Poll loop, UID normalization, debounced `MSG_RFID_CARD_INSERTED` / `MSG_RFID_CARD_REMOVED` events on the bus.
+- ✅ `storage/` — mount SD over SPI2 (pins 10/11/12/13), ensure `/sdcard/mito/`, `storage_write_atomic()` helper, boot self-test. Subscribes to `MSG_STATE_SAVE_REQUEST` (handler lands in Phase 2).
+  - *Lessons learned:* ESP-IDF default `CONFIG_FATFS_LFN_NONE=y` breaks every `.json` path; flipped to `LFN_HEAP=y` in `sdkconfig.defaults`. FatFs `f_rename` does not replace existing targets (returns `FR_EXIST` / `EEXIST`); `storage_write_atomic` now does `remove()` → `rename()`. Both gotchas are the motivating cases for the fresh-docs-check rule in `AGENTS.md`.
 - ⬜ `controls/` — GPIO debounce, rotary quadrature decode, long-press state machine, **locked/normal substate** (locked mode gates all output except the 5 s prev+next chord). Subscribes to `MSG_WEB_MODE_ENTERED` / `EXITED` to switch substates.
+- ⬜ `rfid/` — RC522 on SPI3. Poll loop, UID normalization, debounced `MSG_RFID_CARD_INSERTED` / `MSG_RFID_CARD_REMOVED` events on the bus.
 
-**Exit criterion:** each actor has a self-test routine (UART command) that exercises it. `storage/` round-trips a test playlist through disk. `rfid/` reports UIDs. `controls/` prints every button/rotary event.
+**Exit criterion:** each actor has a self-test routine that exercises it. `storage/` round-trips a test playlist through disk. `rfid/` reports UIDs. `controls/` prints every button/rotary event.
 
-**Hardware needed:** SD breakout, RC522, buttons, rotary encoder on breadboard.
+**Hardware needed:** SD breakout (done), RC522, buttons, rotary encoder on breadboard.
 
 **Risks:** SPI bus separation (SD on SPI2, RC522 on SPI3) should be uneventful on ESP32-S3 but double-check pin constraints first.
 
@@ -212,3 +213,4 @@ These don't block any phase but should be resolved by the end of the correspondi
 
 - *(Apr 2026)* — Initial plan written. Architecture chosen as actor-on-FreeRTOS with event bus. SQLite swapped out for JSON + RAM-authoritative state before any code was written.
 - *(Apr 2026)* — Phase 0 complete. Git initialized with baseline snapshot; `Server/App/Web` deleted; event bus + leds actor live; pattern verified on hardware. Speaker bring-up open item (bass crackle) also closed in this window: 470 µF + 100 nF at amp VIN/GND is the confirmed fix.
+- *(Apr 2026)* — Phase 1a: storage actor live on SPI2, JSON round-trip self-test verified on real SD card. Added "fresh-docs check" working rule to `Device/AGENTS.md` after hitting FatFs LFN + `f_rename` surprises. `sdkconfig.defaults` introduced with `LFN_HEAP=y` so the setting survives regenerations.
