@@ -26,7 +26,16 @@
 #define PIN_I2S_LRC               6
 #define PIN_I2S_DIN               7
 
+// -------- Controls --------
+// Momentary pushbuttons active-low with internal pull-up; wire pin to button
+// to GND. Rotary encoder (EC11-style) uses two channels A/B plus its own
+// integrated pushbutton.
+#define PIN_BTN_NEXT              4
+#define PIN_BTN_PREV             14
+#define PIN_ENC_A                15
+#define PIN_ENC_B                16
+#define PIN_ENC_BTN              17
+
 // -------- Pins to be claimed by later phases --------
-// RFID   (SPI3, Phase 1): CS, MOSI, SCLK, MISO — add when wiring decided.
-// Controls (Phase 1): BTN_NEXT, BTN_PREV, ENC_A, ENC_B, ENC_BTN.
-// Power  (Phase 6): KEY line to DFR1026.
+// RFID  (SPI3, Phase 1 — TBD): CS, MOSI, SCLK, MISO.
+// Power (Phase 6): KEY line to DFR1026.

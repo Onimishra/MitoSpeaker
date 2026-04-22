@@ -2,6 +2,7 @@
 // of substance lives in its own actor.
 
 #include "bus.h"
+#include "controls.h"
 #include "leds.h"
 #include "messages.h"
 #include "storage.h"
@@ -31,12 +32,17 @@ void app_main(void) {
                  esp_err_to_name(storage_err));
     }
 
+    esp_err_t controls_err = controls_start();
+    if (controls_err != ESP_OK) {
+        ESP_LOGE(TAG, "controls_start failed: %s", esp_err_to_name(controls_err));
+    }
+
     // Phase 0 smoke test stays in for now: confirms bus + leds are alive.
     vTaskDelay(pdMS_TO_TICKS(500));
     msg_t m = { .kind = MSG_TEST_BLINK };
     bus_publish(&m);
 
     ESP_LOGI(TAG, "Phase 1 boot complete; main idle");
-    // Future: rfid_start(), controls_start(), audio_start(), playback_start(),
-    // power_start(), webui_start_lazy() added as each phase lands.
+    // Future: rfid_start(), audio_start(), playback_start(), power_start(),
+    // webui_start_lazy() added as each phase lands.
 }
