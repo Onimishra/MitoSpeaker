@@ -5,9 +5,11 @@
 #include "controls.h"
 #include "leds.h"
 #include "messages.h"
+#include "rfid.h"
 #include "storage.h"
 
 #include "esp_err.h"
+#include "esp_event.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -16,6 +18,11 @@ static const char *TAG = "main";
 
 void app_main(void) {
     ESP_LOGI(TAG, "Mito firmware booting");
+
+    // Default event loop is needed by libraries that emit events via
+    // esp_event (abobija/rc522 is the current consumer; Wi-Fi will join
+    // later). Has to come before any *_start() that touches it.
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     bus_init();
 
@@ -35,6 +42,12 @@ void app_main(void) {
     esp_err_t controls_err = controls_start();
     if (controls_err != ESP_OK) {
         ESP_LOGE(TAG, "controls_start failed: %s", esp_err_to_name(controls_err));
+    }
+
+    esp_err_t rfid_err = rfid_start();
+    if (rfid_err != ESP_OK) {
+        ESP_LOGE(TAG, "rfid_start failed: %s — continuing without RFID",
+                 esp_err_to_name(rfid_err));
     }
 
     // Phase 0 smoke test stays in for now: confirms bus + leds are alive.

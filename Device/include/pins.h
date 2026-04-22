@@ -36,6 +36,15 @@
 #define PIN_ENC_B                16
 #define PIN_ENC_BTN              17
 
+// -------- RFID reader (RC522, SPI3) --------
+// Separate SPI bus from SD (SPI2) so they don't need runtime contention.
+// RST is wired so firmware can do a hard reset of the RC522 at boot;
+// soft-reset-only deployments can tie RST to 3V3 and set this to -1.
+#define PIN_RFID_MISO            18
+#define PIN_RFID_MOSI             8
+#define PIN_RFID_SCLK            21
+#define PIN_RFID_CS               9
+#define PIN_RFID_RST              2
+
 // -------- Pins to be claimed by later phases --------
-// RFID  (SPI3, Phase 1 — TBD): CS, MOSI, SCLK, MISO.
 // Power (Phase 6): KEY line to DFR1026.

@@ -33,7 +33,7 @@ Clear dead code. Land the architectural foundation (bus + template actor + first
 
 ---
 
-## Phase 1 — Foundation actors 🟡
+## Phase 1 — Foundation actors ✅
 
 Replicate the template for the remaining hardware-facing actors. Order picked during implementation: storage → controls → rfid (biggest-risk first).
 
@@ -41,7 +41,9 @@ Replicate the template for the remaining hardware-facing actors. Order picked du
   - *Lessons learned:* ESP-IDF default `CONFIG_FATFS_LFN_NONE=y` breaks every `.json` path; flipped to `LFN_HEAP=y` in `sdkconfig.defaults`. FatFs `f_rename` does not replace existing targets (returns `FR_EXIST` / `EEXIST`); `storage_write_atomic` now does `remove()` → `rename()`. Both gotchas are the motivating cases for the fresh-docs-check rule in `AGENTS.md`.
 - ✅ `controls/` — GPIO debounce, rotary quadrature decode, long-press state machine, **locked/normal substate** (locked mode gates all output except the prev+next chord and the 10 s emergency encoder hold). Uses `espressif/button` v4.1.6 + `espressif/knob` v1.0.2 from the ESP registry. Queue-set pattern for two input streams (hardware events + bus messages) serialized on one task. Chord detection via FreeRTOS software timer. Pins: BTN_NEXT=4, BTN_PREV=14, ENC_A=15, ENC_B=16, ENC_BTN=17.
   - *Lesson learned:* `iot_knob` emits two events per EC11 detent (one per half-step); handled in-actor with a `KNOB_STEPS_PER_DETENT` accumulator that collapses half-steps into one detent click and cleanly handles mid-detent reversal. Tunable per encoder type.
-- ⬜ `rfid/` — RC522 on SPI3. Poll loop, UID normalization, debounced `MSG_RFID_CARD_INSERTED` / `MSG_RFID_CARD_REMOVED` events on the bus.
+- ✅ `rfid/` — RC522 on SPI3 (pins CS=9, MOSI=8, SCLK=21, MISO=18, RST=2). Uses `abobija/rc522` v3.4.3; library owns the ISO-14443 state machine, we surface `ACTIVE`-enter → `MSG_RFID_CARD_INSERTED` and `ACTIVE`-exit-to-IDLE → `MSG_RFID_CARD_REMOVED`. Thin-adapter actor (no substates). Two distinct MIFARE cards verified on hardware.
+  - *Lesson learned:* library delivers events via the default `esp_event` loop, so `esp_event_loop_create_default()` must run once in `app_main` before any actor that consumes events. Wi-Fi and HTTP server will reuse the same loop later.
+  - *Open hardware TODO:* concurrent storage+rfid verification pending a breadboard with shared 3V3 rails; each actor works standalone.
 
 **Exit criterion:** each actor has a self-test routine that exercises it. `storage/` round-trips a test playlist through disk. `rfid/` reports UIDs. `controls/` prints every button/rotary event.
 
@@ -216,3 +218,4 @@ These don't block any phase but should be resolved by the end of the correspondi
 - *(Apr 2026)* — Phase 0 complete. Git initialized with baseline snapshot; `Server/App/Web` deleted; event bus + leds actor live; pattern verified on hardware. Speaker bring-up open item (bass crackle) also closed in this window: 470 µF + 100 nF at amp VIN/GND is the confirmed fix.
 - *(Apr 2026)* — Phase 1a: storage actor live on SPI2, JSON round-trip self-test verified on real SD card. Added "fresh-docs check" working rule to `Device/AGENTS.md` after hitting FatFs LFN + `f_rename` surprises. `sdkconfig.defaults` introduced with `LFN_HEAP=y` so the setting survives regenerations.
 - *(Apr 2026)* — Phase 1b: controls actor live; buttons, encoder, chord, long-press, NORMAL/LOCKED substates all exercised on hardware. Half-step-per-detent quirk in `iot_knob` handled in-actor via accumulator. Queue-set pattern documented as an acceptable deviation from single-queue actor template when upstream components have their own thread contexts.
+- *(Apr 2026)* — Phase 1c: rfid actor live on SPI3 using `abobija/rc522`. Two MIFARE cards verified standalone. `esp_event_loop_create_default()` now part of platform init so future event-based libraries (Wi-Fi, HTTP server) can share it. Phase 1 fully complete pending one concurrent-integration test once user has a breadboard with shared 3V3 rails.
