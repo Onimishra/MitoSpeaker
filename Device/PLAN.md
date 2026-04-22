@@ -53,19 +53,27 @@ Replicate the template for the remaining hardware-facing actors. Order picked du
 
 ---
 
-## Phase 2 — Content model ⬜
+## Phase 2 — Content model 🟡
 
 Turn raw storage access into a playback-shaped API inside `storage/`.
 
-- ⬜ File indexer: scan SD for `.mp3` files, reconcile `tracks.json` (add new, mark missing).
-- ⬜ Playlist operations: create / list / reorder / delete / add-track / remove-track.
-- ⬜ Card association: `assoc_card(uid, playlist_id)`, `playlist_for_card(uid)`.
-- ⬜ State operations: `save_playback_state(playlist_id, track_idx, position_ms)`, `load_playback_state(playlist_id)` — all go through `storage_write_atomic()`.
-- ⬜ **Developer seed CLI** (UART command): create a playlist, add tracks, associate with a test card UID. Unblocks Phase 3/4 development before the web UI exists.
+### Phase 2a — In-RAM content model + persistence ✅
+- ✅ Split storage module into `storage.c` (actor / mount / atomic IO) + `content.c` (data model / JSON / accessors / mutators), sharing one state + one mutex. Public API in `include/content.h`.
+- ✅ Boot load of `/mito/{playlists,cards,state,tracks}.json` with version-tagged schemas. Corrupt file → treat as empty in RAM, don't overwrite (next mutation replaces it atomically). Missing file → create empty valid-shape default on first boot.
+- ✅ Accessors: `content_playlist_for_card`, `content_get_playlist_info`, `content_get_playlist_track`, `content_get_playback_state`, `content_get_counts`. All mutex-protected, copy-out semantics.
+- ✅ Mutators: `content_create_playlist`, `content_add_track_to_playlist`, `content_set_playlist_config`, `content_bind_card`, `content_set_playback_state`. Each publishes `MSG_STATE_SAVE_REQUEST` with the right `collection_id`.
+- ✅ Storage task dispatches `MSG_STATE_SAVE_REQUEST` → `content_save_collection()` → `storage_write_atomic()`.
+- ✅ Boot self-test reworked: creates a `SelfTest` playlist bound to sentinel UID `FF:FF:FF:FF` on first boot; subsequent boots verify the binding round-trips through disk.
+- ✅ Temporary `MSG_RFID_CARD_INSERTED` subscription inside `storage/` logs `card UID -> playlist N (name)` or `no binding yet` on every tap. Removed when `playback/` takes over in Phase 4.
+- ✅ Hardware verification: first boot seeded, power-cycle confirmed `(persisted)` (Apr 2026).
 
-**Exit criterion:** via UART, create a playlist, associate a card UID, verify everything round-trips across a reboot.
+### Phase 2b — File indexer ⬜
+- ⬜ Scan `/sdcard/music/` (or wherever uploads land) recursively for `.mp3`; reconcile `tracks.json` (add new, remove missing). Store cached duration if we can read MP3 headers cheaply enough at index time.
+- ⬜ Expose `content_reindex_tracks()` to be called on demand (boot, after USB-MSC disconnect in Phase 8, after web-UI upload in Phase 7).
 
-**Risks:** none beyond ordinary FatFs quirks.
+**Exit criterion:** via log inspection and a power-cycle, the self-test confirms persistence works; real cards resolve (or report "no binding yet") in the log.
+
+**Risks:** none surfaced in 2a beyond the mutex-taken-briefly-during-read pattern, which needs holding up when Phase 4 actually exercises it concurrently.
 
 ---
 
@@ -219,3 +227,4 @@ These don't block any phase but should be resolved by the end of the correspondi
 - *(Apr 2026)* — Phase 1a: storage actor live on SPI2, JSON round-trip self-test verified on real SD card. Added "fresh-docs check" working rule to `Device/AGENTS.md` after hitting FatFs LFN + `f_rename` surprises. `sdkconfig.defaults` introduced with `LFN_HEAP=y` so the setting survives regenerations.
 - *(Apr 2026)* — Phase 1b: controls actor live; buttons, encoder, chord, long-press, NORMAL/LOCKED substates all exercised on hardware. Half-step-per-detent quirk in `iot_knob` handled in-actor via accumulator. Queue-set pattern documented as an acceptable deviation from single-queue actor template when upstream components have their own thread contexts.
 - *(Apr 2026)* — Phase 1c: rfid actor live on SPI3 using `abobija/rc522`. Two MIFARE cards verified standalone. `esp_event_loop_create_default()` now part of platform init so future event-based libraries (Wi-Fi, HTTP server) can share it. Phase 1 fully complete pending one concurrent-integration test once user has a breadboard with shared 3V3 rails.
+- *(Apr 2026)* — Phase 2a: content model landed and verified on hardware. Storage split into actor plumbing + content data model sharing one mutex. Four JSON collections load at boot, save via `MSG_STATE_SAVE_REQUEST`. Boot self-test verifies round-trip across reboots via a sentinel `SelfTest` playlist. Caught and fixed a boot-order bug: subscription has to happen before mutators publish, otherwise their save requests fire into the void. File indexer (2b) deferred until user has .mp3 files on SD. Also added a 3 s `vTaskDelay` at the top of `app_main` for dev ergonomics (USB-CDC reconnect window); remove before shipping.

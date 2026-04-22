@@ -10,10 +10,10 @@
 #include "storage.h"
 
 #include "bus.h"
+#include "content.h"
 #include "messages.h"
 #include "pins.h"
 
-#include "cJSON.h"
 #include "driver/sdspi_host.h"
 #include "driver/spi_common.h"
 #include "esp_err.h"
@@ -35,7 +35,6 @@
 
 #define STORAGE_MOUNT_POINT     "/sdcard"
 #define STORAGE_DIR             STORAGE_MOUNT_POINT "/mito"
-#define STORAGE_SMOKE_FILE      STORAGE_DIR "/smoke.json"
 
 #define STORAGE_QUEUE_DEPTH     8
 #define STORAGE_TASK_STACK      6144
@@ -213,69 +212,65 @@ esp_err_t storage_read_all(const char *path, uint8_t **out_data, size_t *out_len
     return ESP_OK;
 }
 
-// --------------------------- boot self-test ---------------------------
+// --------------------------- boot self-test (content round-trip) ---------------------------
 
-// Builds a small JSON object, writes it via storage_write_atomic(), reads it
-// back, parses it, and asserts field equality. Proves the mount + write +
-// read + JSON path end-to-end.
-static esp_err_t boot_self_test(void) {
-    cJSON *root = cJSON_CreateObject();
-    if (!root) return ESP_ERR_NO_MEM;
-    cJSON_AddNumberToObject(root, "version", 1);
-    cJSON_AddStringToObject(root, "kind",    "playlist");
-    cJSON_AddStringToObject(root, "name",    "smoke test");
-    cJSON *tracks = cJSON_AddArrayToObject(root, "tracks");
-    cJSON_AddItemToArray(tracks, cJSON_CreateString("/music/demo1.mp3"));
-    cJSON_AddItemToArray(tracks, cJSON_CreateString("/music/demo2.mp3"));
+// Synthetic UID used by the self-test ("FF:FF:FF:FF"). Safe sentinel —
+// no real RFID card has this pattern, so it won't collide with user data.
+static const uint8_t SELFTEST_UID[]      = { 0xFF, 0xFF, 0xFF, 0xFF };
+static const uint8_t SELFTEST_UID_LEN    = 4;
+static const char   *SELFTEST_PLAYLIST   = "SelfTest";
 
-    char *rendered = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!rendered) return ESP_FAIL;
-
-    size_t rendered_len = strlen(rendered);
-    esp_err_t err = storage_write_atomic(STORAGE_SMOKE_FILE, rendered, rendered_len);
-    free(rendered);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "self-test write failed: %s", esp_err_to_name(err));
-        return err;
-    }
-
-    uint8_t *buf = NULL;
-    size_t   buf_len = 0;
-    err = storage_read_all(STORAGE_SMOKE_FILE, &buf, &buf_len);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "self-test read failed: %s", esp_err_to_name(err));
-        return err;
-    }
-
-    cJSON *parsed = cJSON_Parse((const char *)buf);
-    free(buf);
-    if (!parsed) {
-        ESP_LOGE(TAG, "self-test JSON parse failed");
+// First boot: create a test playlist and bind the synthetic UID.
+// Subsequent boots: find them and verify the binding still resolves.
+// Proves content_init() loaded state correctly AND that previously saved
+// state persisted through power-cycle + remount + JSON round-trip.
+static esp_err_t content_self_test(void) {
+    uint16_t bound = content_playlist_for_card(SELFTEST_UID, SELFTEST_UID_LEN);
+    if (bound != CONTENT_INVALID_ID) {
+        char name[CONTENT_MAX_NAME_LEN] = {0};
+        if (content_get_playlist_info(bound, name, sizeof(name), NULL, NULL) == ESP_OK &&
+            strcmp(name, SELFTEST_PLAYLIST) == 0) {
+            ESP_LOGI(TAG, "self-test OK: FF:FF:FF:FF -> playlist %u (%s) (persisted)",
+                     bound, name);
+            return ESP_OK;
+        }
+        ESP_LOGE(TAG, "self-test: UID bound to playlist %u but name mismatch", bound);
         return ESP_FAIL;
     }
 
-    cJSON *name = cJSON_GetObjectItem(parsed, "name");
-    bool name_ok = name && cJSON_IsString(name) &&
-                   strcmp(name->valuestring, "smoke test") == 0;
-
-    cJSON *tracks_arr = cJSON_GetObjectItem(parsed, "tracks");
-    int track_count = tracks_arr ? cJSON_GetArraySize(tracks_arr) : -1;
-
-    cJSON_Delete(parsed);
-
-    if (!name_ok || track_count != 2) {
-        ESP_LOGE(TAG, "self-test content mismatch (name_ok=%d tracks=%d)",
-                 (int)name_ok, track_count);
-        return ESP_FAIL;
-    }
-
-    ESP_LOGI(TAG, "self-test OK: %zu bytes round-tripped through %s",
-             rendered_len, STORAGE_SMOKE_FILE);
+    // First boot — create.
+    uint16_t new_id = 0;
+    esp_err_t err = content_create_playlist(SELFTEST_PLAYLIST, &new_id);
+    if (err != ESP_OK) return err;
+    err = content_bind_card(SELFTEST_UID, SELFTEST_UID_LEN, new_id);
+    if (err != ESP_OK) return err;
+    ESP_LOGI(TAG, "self-test: first boot, seeded playlist %u (%s) with UID FF:FF:FF:FF; reboot to verify persistence",
+             new_id, SELFTEST_PLAYLIST);
     return ESP_OK;
 }
 
 // --------------------------- task body ---------------------------
+
+// Temporary Phase 2 verification helper: on card insert, resolve which
+// playlist (if any) it's bound to and log it. Phase 4 hands this over to
+// the playback actor; once that's live, remove this subscription.
+static void handle_card_inserted(const msg_t *m) {
+    uint16_t pid = content_playlist_for_card(m->payload.card.uid, m->payload.card.len);
+    char uid_str[CONTENT_MAX_UID_LEN * 3];
+    size_t off = 0;
+    for (uint8_t i = 0; i < m->payload.card.len && off + 3 < sizeof(uid_str); i++) {
+        off += snprintf(uid_str + off, sizeof(uid_str) - off, "%02X%s",
+                        m->payload.card.uid[i],
+                        (i + 1 < m->payload.card.len) ? ":" : "");
+    }
+    if (pid == CONTENT_INVALID_ID) {
+        ESP_LOGI(TAG, "card %s -> no binding yet", uid_str);
+    } else {
+        char name[CONTENT_MAX_NAME_LEN] = {0};
+        content_get_playlist_info(pid, name, sizeof(name), NULL, NULL);
+        ESP_LOGI(TAG, "card %s -> playlist %u (%s)", uid_str, pid, name);
+    }
+}
 
 static void storage_task(void *arg) {
     (void)arg;
@@ -284,11 +279,19 @@ static void storage_task(void *arg) {
     for (;;) {
         if (xQueueReceive(s_queue, &msg, portMAX_DELAY) != pdTRUE) continue;
         switch (msg.kind) {
-            case MSG_STATE_SAVE_REQUEST:
-                // Phase 2 will dispatch to the right per-collection serializer
-                // based on msg.payload.save.collection_id.
-                ESP_LOGD(TAG, "MSG_STATE_SAVE_REQUEST (collection=%u) — not yet wired",
-                         (unsigned)msg.payload.save.collection_id);
+            case MSG_STATE_SAVE_REQUEST: {
+                content_collection_t c =
+                    (content_collection_t)msg.payload.save.collection_id;
+                ESP_LOGI(TAG, "save collection %d", (int)c);
+                esp_err_t err = content_save_collection(c);
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "save collection %d failed: %s",
+                             (int)c, esp_err_to_name(err));
+                }
+                break;
+            }
+            case MSG_RFID_CARD_INSERTED:
+                handle_card_inserted(&msg);
                 break;
             default:
                 ESP_LOGW(TAG, "unexpected msg kind %d", (int)msg.kind);
@@ -318,15 +321,28 @@ esp_err_t storage_start(void) {
         return err;
     }
 
-    err = boot_self_test();
+    // Subscribe BEFORE content_self_test so its seeding mutators' save
+    // requests land in our queue — the task we start at the end of this
+    // function will drain them. (Content_init writes defaults directly,
+    // not via the bus, so it's safe to run either before or after.)
+    bus_subscribe(MSG_STATE_SAVE_REQUEST, s_queue);
+    bus_subscribe(MSG_RFID_CARD_INSERTED, s_queue);  // temporary: Phase 2 visibility
+
+    // Load all JSON collections into RAM (creates empty defaults if missing).
+    err = content_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "content_init: %s", esp_err_to_name(err));
+        set_state(STORAGE_STATE_ERROR);
+        return err;
+    }
+
+    err = content_self_test();
     if (err != ESP_OK) {
         set_state(STORAGE_STATE_ERROR);
         return err;
     }
 
     set_state(STORAGE_STATE_READY);
-
-    bus_subscribe(MSG_STATE_SAVE_REQUEST, s_queue);
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         storage_task, "storage_task", STORAGE_TASK_STACK, NULL,

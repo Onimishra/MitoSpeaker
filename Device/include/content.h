@@ -1,0 +1,100 @@
+// content.h — in-RAM content model + accessors/mutators.
+//
+// The storage actor owns this state. Other modules read it through the
+// accessors below (which take a mutex internally and copy values out) and
+// ask for mutations through the mutator API (which updates in-RAM state
+// and publishes MSG_STATE_SAVE_REQUEST so storage's task writes JSON).
+//
+// Never hand out bare pointers from this module — lifetimes aren't safe
+// against concurrent mutation. Accessors take out-parameters.
+//
+// File layout on SD (all under /sdcard/mito/, format in AGENTS.md):
+//   playlists.json   cards.json   tracks.json   state.json
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include "esp_err.h"
+
+// --- sizing ---
+#define CONTENT_MAX_PATH_LEN        128
+#define CONTENT_MAX_NAME_LEN         64
+#define CONTENT_MAX_UID_LEN          10
+#define CONTENT_INVALID_ID            0   // 0 reserved as "none"
+
+// --- value types ---
+
+typedef struct {
+    bool resume_mode;    // false = start at beginning, true = resume last position
+    bool auto_advance;   // false = pause between tracks (bedtime mode), true = continuous
+} playlist_config_t;
+
+typedef struct {
+    uint16_t          playlist_id;
+    uint16_t          track_index;
+    uint32_t          position_ms;
+    uint32_t          updated_at_unix;  // epoch seconds (best-effort)
+} playback_state_t;
+
+// --- collection identifiers (for MSG_STATE_SAVE_REQUEST dispatch) ---
+
+typedef enum {
+    CONTENT_COLL_NONE      = 0,
+    CONTENT_COLL_PLAYLISTS = 1,
+    CONTENT_COLL_CARDS     = 2,
+    CONTENT_COLL_TRACKS    = 3,
+    CONTENT_COLL_STATE     = 4,
+} content_collection_t;
+
+// --- lifecycle (called by the storage actor) ---
+
+// Initialize in-RAM state, create the mutex, load each JSON file from
+// /sdcard/mito/ (creating empty defaults if missing). Must be called
+// exactly once, after storage_start() has mounted the SD.
+esp_err_t content_init(void);
+
+// Serialize `collection` back to its JSON file on SD via
+// storage_write_atomic(). Called by the storage task in response to
+// MSG_STATE_SAVE_REQUEST.
+esp_err_t content_save_collection(content_collection_t collection);
+
+// --- read accessors (safe from any task) ---
+
+// Look up which playlist (if any) is bound to this card UID.
+// Returns CONTENT_INVALID_ID when no binding exists.
+uint16_t content_playlist_for_card(const uint8_t *uid, uint8_t uid_len);
+
+// Fill summary info about a playlist. Any out-param may be NULL if not needed.
+// Returns ESP_ERR_NOT_FOUND if the id is unknown.
+esp_err_t content_get_playlist_info(uint16_t playlist_id,
+                                    char *name_out, size_t name_sz,
+                                    uint16_t *track_count_out,
+                                    playlist_config_t *config_out);
+
+// Copy the path of one track in a playlist into path_out.
+esp_err_t content_get_playlist_track(uint16_t playlist_id, uint16_t track_index,
+                                     char *path_out, size_t path_sz);
+
+// Get last-known playback state for a playlist; returns ESP_ERR_NOT_FOUND if none.
+esp_err_t content_get_playback_state(uint16_t playlist_id, playback_state_t *out);
+
+// Stats for diagnostic logging / self-tests.
+void content_get_counts(uint16_t *playlists, uint16_t *cards,
+                        uint16_t *tracks,    uint16_t *states);
+
+// --- mutators ---
+//
+// Each updates in-RAM state under the mutex, then publishes
+// MSG_STATE_SAVE_REQUEST on the bus with the affected collection so the
+// storage task persists the change.
+
+esp_err_t content_create_playlist(const char *name, uint16_t *id_out);
+esp_err_t content_add_track_to_playlist(uint16_t playlist_id, const char *path);
+esp_err_t content_set_playlist_config(uint16_t playlist_id, playlist_config_t cfg);
+
+esp_err_t content_bind_card(const uint8_t *uid, uint8_t uid_len, uint16_t playlist_id);
+
+esp_err_t content_set_playback_state(uint16_t playlist_id,
+                                     uint16_t track_index,
+                                     uint32_t position_ms);

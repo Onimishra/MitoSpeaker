@@ -17,6 +17,13 @@
 static const char *TAG = "main";
 
 void app_main(void) {
+    // Dev-only: USB-CDC (native USB-JTAG-Serial on ESP32-S3) de-enumerates
+    // on reset, so PlatformIO's monitor misses ~500ms of early boot logs
+    // after `pio run -t upload && pio device monitor`. Give the monitor
+    // time to reconnect before we start logging anything we care about.
+    // Remove this before shipping.
+    vTaskDelay(pdMS_TO_TICKS(3000));
+
     ESP_LOGI(TAG, "Mito firmware booting");
 
     // Default event loop is needed by libraries that emit events via
