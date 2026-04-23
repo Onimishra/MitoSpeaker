@@ -24,14 +24,34 @@ but layout / CSS / page structure all iterate instantly.
 
 ## File layout
 
-- `index.html` — single page; all navigation is client-side JS.
-- `style.css` — all styles; no preprocessor, no build step.
-- `app.js` — client logic. Loaded as a regular `<script>`, no modules.
+- `index.html` — single page; **CSS inlined in `<head>`**, no script tag.
+- `style.css` — kept as a reference copy; served via `/style.css` but
+  nothing in `index.html` links to it today. See "Captive-portal
+  sandbox" below for why.
+- `app.js` — same deal: served via `/app.js`, not linked from the page.
+
+### Captive-portal sandbox
+
+iOS's Captive Network Assistant (and Android's equivalent) renders the
+initial HTML inside a locked-down WebView that unreliably loads external
+`<link>` / `<script>` resources. In testing (Phase 7b), serving a page
+that referenced external CSS via `<link rel="stylesheet">` rendered as
+a blank white sheet in the captive modal.
+
+So the on-device placeholder inlines its styles and skips JS entirely.
+This guarantees the captive modal shows meaningful, styled content in a
+single round-trip, regardless of what the OS's sandbox feels like
+fetching today.
+
+`style.css` and `app.js` stay in the folder (and embedded in the
+firmware) as hooks for Phase 9 — once the real SPA is behind a build
+step and the user opens the UI in a full Safari tab (past the captive
+sandbox), external resources work normally again.
 
 Plain vanilla on purpose. When we want framework scaffolding, reactive
-state, routing, etc., Phase 9 will reshape this into a proper SPA (likely
-Vite + a small framework) and the build step will produce the files that
-`EMBED_FILES` picks up. This folder is deliberately structured so that
+state, routing, etc., Phase 9 will reshape this into a proper SPA
+(likely Vite + a small framework) and the build step will produce the
+files that get embedded. This folder is deliberately structured so that
 migration is straightforward.
 
 ## What this phase delivers

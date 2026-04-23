@@ -4,18 +4,77 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Mito Setup</title>
-  <link rel="stylesheet" href="./style.css" />
+  <!--
+    Styles are intentionally inlined here (rather than `<link
+    rel="stylesheet" href="./style.css">`) so the page renders fully
+    styled inside iOS's Captive Network Assistant modal, which runs in
+    a restrictive sandbox that frequently blocks or silently drops
+    subresource fetches. Keeping everything in a single response also
+    means the captive modal is guaranteed to show meaningful content on
+    the first round-trip, regardless of DNS / redirect timing.
+
+    When Phase 9 introduces a real SPA with a build step, the build can
+    inline whatever's needed for the captive landing and ship the richer
+    app as separate assets that load once the user opens the UI in a
+    real browser window (past the CNA sandbox).
+  -->
+  <style>
+    :root {
+      --bg:        #fdfcf7;
+      --fg:        #262626;
+      --muted:     #7a7266;
+      --accent:    #d48b2a;
+      --card:      #f4efe1;
+      --border:    #e4dcc7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: var(--fg);
+      background: var(--bg);
+      min-height: 100vh;
+    }
+    main {
+      max-width: 640px;
+      margin: 0 auto;
+      padding: 3rem 1.5rem 4rem;
+    }
+    h1 {
+      margin: 0;
+      font-size: 3rem;
+      font-weight: 700;
+      color: var(--accent);
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      margin: 0.25rem 0 2rem;
+      color: var(--muted);
+      font-size: 1.1rem;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+    }
+    #app {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.5rem;
+      line-height: 1.6;
+    }
+    #app p { margin: 0 0 1rem; }
+    #app p:last-child { margin-bottom: 0; }
+    strong { color: var(--accent); }
+  </style>
 </head>
 <body>
   <main>
     <h1>Mito</h1>
     <p class="subtitle">Setup mode</p>
     <div id="app">
-      <p>Phase 7 work in progress — the real UI lands in 7b / 7c / 7d.</p>
+      <p>Phase 7 work in progress — the real UI lands in 7c / 7d.</p>
       <p>When it's built, you'll upload audio, create playlists, and bind cards from here.</p>
       <p>To return to playback mode, hold <strong>prev</strong> + <strong>next</strong> together for 5 seconds.</p>
     </div>
   </main>
-  <script src="./app.js"></script>
 </body>
 </html>

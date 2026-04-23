@@ -20,6 +20,7 @@
 #include "webui.h"
 
 #include "bus.h"
+#include "dns_server.h"
 #include "messages.h"
 
 #include "esp_err.h"
@@ -84,11 +85,34 @@ typedef enum {
     WEBUI_ACTIVE,     // AP up + HTTP server up
 } webui_state_t;
 
-static QueueHandle_t   s_queue;
-static webui_state_t   s_state = WEBUI_INACTIVE;
-static esp_netif_t    *s_ap_netif;
-static httpd_handle_t  s_server;
-static char            s_ap_suffix[AP_SSID_SUFFIX_LEN + 1];   // 4 chars + NUL
+static QueueHandle_t              s_queue;
+static webui_state_t              s_state = WEBUI_INACTIVE;
+static esp_netif_t               *s_ap_netif;
+static httpd_handle_t             s_server;
+static char                       s_ap_suffix[AP_SSID_SUFFIX_LEN + 1];   // 4 chars + NUL
+static esp_event_handler_instance_t s_ap_evt_handler;
+
+// Log when the driver has actually started beaconing — distinct from
+// "we called esp_wifi_start() and it returned OK". The gap is usually
+// tens of ms (well under phone scan cadence), but treating the event
+// as the real "ready" moment is the semantically correct hook and
+// gives us a clean seam for future work (e.g. withholding
+// MSG_WEB_MODE_ENTERED until beacons are live).
+static void on_wifi_ap_event(void *arg, esp_event_base_t base,
+                             int32_t event_id, void *data) {
+    (void)arg; (void)base; (void)data;
+    if (event_id == WIFI_EVENT_AP_START) {
+        ESP_LOGI(TAG, "AP broadcasting (WIFI_EVENT_AP_START)");
+    } else if (event_id == WIFI_EVENT_AP_STACONNECTED) {
+        wifi_event_ap_staconnected_t *e = data;
+        ESP_LOGI(TAG, "station joined AID=%d mac=%02x:%02x:%02x:%02x:%02x:%02x",
+                 e->aid, e->mac[0], e->mac[1], e->mac[2],
+                 e->mac[3], e->mac[4], e->mac[5]);
+    } else if (event_id == WIFI_EVENT_AP_STADISCONNECTED) {
+        wifi_event_ap_stadisconnected_t *e = data;
+        ESP_LOGI(TAG, "station left AID=%d reason=%d", e->aid, e->reason);
+    }
+}
 
 // --------------------------- AP SSID suffix ---------------------------
 
@@ -106,39 +130,90 @@ static void generate_random_suffix(char out[AP_SSID_SUFFIX_LEN + 1]) {
 
 // --------------------------- HTTP handlers ---------------------------
 
-static esp_err_t serve_embedded(httpd_req_t *req,
-                                const char *content_type,
-                                const uint8_t *start,
-                                const uint8_t *end) {
-    httpd_resp_set_type(req, content_type);
-    // Short cache — owners re-enter setup mode rarely enough that we don't
-    // need aggressive caching, and a fresh page on each visit avoids
-    // confusion when we push a new UI version with the next flash.
+// Static asset table. Order doesn't matter; longest-prefix isn't
+// needed since we match the full path verbatim. Add new files here
+// (and extend the EMBED rules in src/CMakeLists.txt), no new handler
+// wiring required.
+typedef struct {
+    const char    *path;           // request path, exact match
+    const char    *content_type;   // Content-Type header
+    const uint8_t *start;
+    const uint8_t *end;
+} static_asset_t;
+
+static const static_asset_t STATIC_ASSETS[] = {
+    { "/",           "text/html; charset=utf-8",           index_html_start, index_html_end },
+    { "/style.css",  "text/css; charset=utf-8",            style_css_start,  style_css_end  },
+    { "/app.js",     "application/javascript; charset=utf-8", app_js_start,     app_js_end  },
+};
+#define STATIC_ASSET_COUNT (sizeof(STATIC_ASSETS) / sizeof(STATIC_ASSETS[0]))
+
+static esp_err_t serve_embedded(httpd_req_t *req, const static_asset_t *a) {
+    httpd_resp_set_type(req, a->content_type);
+    // Short cache — owners re-enter setup mode rarely enough that we
+    // don't need aggressive caching, and a fresh page on each visit
+    // avoids confusion when we push a new UI version with the next
+    // flash.
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-    return httpd_resp_send(req, (const char *)start, end - start);
+    return httpd_resp_send(req, (const char *)a->start, a->end - a->start);
 }
 
-static esp_err_t handle_index(httpd_req_t *req) {
-    return serve_embedded(req, "text/html; charset=utf-8",
-                          index_html_start, index_html_end);
+// Single wildcard handler. `httpd_config_t.uri_match_fn` is set to
+// httpd_uri_match_wildcard below, so one `/*` entry catches every GET.
+//
+// Unknown paths serve the index page with 200 OK rather than a 302
+// redirect. Reasons:
+//   - iOS's captive probe (/hotspot-detect.html) considers *anything
+//     but the literal "Success" body* as captive. Serving index.html
+//     directly trips the detection AND fills the modal with the UI in
+//     a single round-trip, no redirect chain to race / cache.
+//   - Android (/generate_204) expects HTTP 204; any 200+body response
+//     also flips captive mode.
+//   - Windows (/connecttest.txt) expects specific plain text; any
+//     divergent content triggers captive.
+//   - 302s to the same origin can get cached or rejected by OS-level
+//     captive-portal engines that try to avoid redirect loops, which
+//     caused "first time shows content, second time black, third time
+//     doesn't open" flakiness during 7b bring-up.
+// The practical downside (a genuine typo to /foo shows the home page
+// silently instead of a 404) is fine for this phase.
+static esp_err_t handle_any(httpd_req_t *req) {
+    // req->uri is the request-target verbatim — it can include a
+    // `?query`, which would break exact-match against the asset table.
+    // Compare only the path portion.
+    const char *path = req->uri;
+    const char *q = strchr(path, '?');
+    size_t path_len = q ? (size_t)(q - path) : strlen(path);
+
+    for (size_t i = 0; i < STATIC_ASSET_COUNT; i++) {
+        const char *asset_path = STATIC_ASSETS[i].path;
+        if (strlen(asset_path) == path_len &&
+            strncmp(path, asset_path, path_len) == 0) {
+            return serve_embedded(req, &STATIC_ASSETS[i]);
+        }
+    }
+    ESP_LOGI(TAG, "captive fallback '%s' — serving index", req->uri);
+    return serve_embedded(req, &STATIC_ASSETS[0]);   // STATIC_ASSETS[0] is "/"
 }
 
-static esp_err_t handle_style(httpd_req_t *req) {
-    return serve_embedded(req, "text/css; charset=utf-8",
-                          style_css_start, style_css_end);
-}
+static const httpd_uri_t URI_ANY = {
+    .uri      = "/*",
+    .method   = HTTP_GET,
+    .handler  = handle_any,
+    .user_ctx = NULL,
+};
 
-static esp_err_t handle_app_js(httpd_req_t *req) {
-    return serve_embedded(req, "application/javascript; charset=utf-8",
-                          app_js_start, app_js_end);
-}
-
-static const httpd_uri_t URI_INDEX = {
-    .uri = "/", .method = HTTP_GET, .handler = handle_index, .user_ctx = NULL };
-static const httpd_uri_t URI_STYLE = {
-    .uri = "/style.css", .method = HTTP_GET, .handler = handle_style, .user_ctx = NULL };
-static const httpd_uri_t URI_APP_JS = {
-    .uri = "/app.js", .method = HTTP_GET, .handler = handle_app_js, .user_ctx = NULL };
+// Explicit "/" route. ESP-IDF's httpd_uri_match_wildcard handles `/*`
+// matching `/` correctly per its implementation, but registering the
+// root separately is defensive: it also ensures the root can be served
+// even if uri_match_fn ever reverts to exact-strncmp, and guards
+// against future firmware picking up a different matcher default.
+static const httpd_uri_t URI_ROOT = {
+    .uri      = "/",
+    .method   = HTTP_GET,
+    .handler  = handle_any,
+    .user_ctx = NULL,
+};
 
 // --------------------------- AP + server lifecycle ---------------------------
 
@@ -153,6 +228,14 @@ static esp_err_t bring_up_ap(void) {
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     WEBUI_RETURN_ON_ERR(esp_wifi_init(&cfg));
 
+    // Listen for AP lifecycle events. Mainly gives us a clean "AP is
+    // now broadcasting" log line (distinct from "esp_wifi_start()
+    // returned"), plus visibility into station join/leave during
+    // captive debugging. Registered per bring-up so teardown can undo
+    // it symmetrically via esp_event_handler_instance_unregister.
+    WEBUI_RETURN_ON_ERR(esp_event_handler_instance_register(
+        WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_ap_event, NULL, &s_ap_evt_handler));
+
     wifi_config_t wc = {0};
     int n = snprintf((char *)wc.ap.ssid, sizeof(wc.ap.ssid),
                      "%s%s", AP_SSID_PREFIX, s_ap_suffix);
@@ -163,31 +246,31 @@ static esp_err_t bring_up_ap(void) {
 
     WEBUI_RETURN_ON_ERR(esp_wifi_set_mode(WIFI_MODE_AP));
     WEBUI_RETURN_ON_ERR(esp_wifi_set_config(WIFI_IF_AP, &wc));
-    WEBUI_RETURN_ON_ERR(esp_wifi_start());
 
     // Advertise the captive-portal URI via DHCP option 114 (RFC 8910).
     // Modern iOS (14+) and Android (11+) pop the captive-portal modal
-    // based on this alone; older phones or Windows may need the DNS +
-    // probe-URL redirect that's scoped to Phase 7b.
+    // based on this alone. Older phones / Windows fall back to the
+    // DNS hijack + HTTP probe redirect (see dns_server.c and
+    // redirect_to_portal() below).
     //
-    // The esp_netif DHCP server must be stopped before changing options
-    // and restarted after — that's the documented contract. We tolerate
-    // failures here: a missing captive modal is a UX papercut, not a
-    // reason to tear down the whole AP.
+    // Must be set BEFORE esp_wifi_start(): the netif already exists at
+    // this point (esp_netif_create_default_wifi_ap above), but the
+    // DHCP server hasn't started yet, so dhcps_option() can install the
+    // advertised value cleanly. Setting it after wifi_start races the
+    // DHCP-server auto-start and lost reliably enough that one session
+    // would succeed and the next would return
+    // ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED.
     static const char CAPTIVE_URI[] = "http://192.168.4.1/";
-    esp_netif_dhcp_status_t dhcp_status;
-    if (esp_netif_dhcps_get_status(s_ap_netif, &dhcp_status) == ESP_OK &&
-        dhcp_status == ESP_NETIF_DHCP_STARTED) {
-        esp_netif_dhcps_stop(s_ap_netif);
-    }
     esp_err_t cap_err = esp_netif_dhcps_option(
         s_ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_CAPTIVEPORTAL_URI,
         (void *)CAPTIVE_URI, sizeof(CAPTIVE_URI) - 1);
     if (cap_err != ESP_OK) {
-        ESP_LOGW(TAG, "captive-portal DHCP option not set: %s",
+        ESP_LOGW(TAG, "captive-portal DHCP option not set: %s "
+                      "(DNS hijack will still flip phones into captive mode)",
                  esp_err_to_name(cap_err));
     }
-    esp_netif_dhcps_start(s_ap_netif);
+
+    WEBUI_RETURN_ON_ERR(esp_wifi_start());
 
     ESP_LOGI(TAG, "AP up: SSID=\"%s%s\" open (no password), channel %d, captive=%s",
              AP_SSID_PREFIX, s_ap_suffix, AP_CHANNEL, CAPTIVE_URI);
@@ -200,15 +283,29 @@ static esp_err_t bring_up_server(void) {
     config.recv_wait_timeout = HTTPD_RECV_TIMEOUT_S;
     config.send_wait_timeout = HTTPD_SEND_TIMEOUT_S;
     config.core_id           = 0;
+    // Required so the `/*` URI in URI_ANY matches every path (default
+    // match_fn does exact-string compare).
+    config.uri_match_fn      = httpd_uri_match_wildcard;
+    // Captive-portal clients (iOS especially) pummel the server with
+    // parallel probe connections as they run their detection cycle,
+    // and the httpd default of 7 open sockets gets exhausted quickly
+    // enough to produce `accept: errno 23` (ENFILE) after a few
+    // reconnects. LRU purge lets us drop the oldest idle connection
+    // when a new one arrives instead of refusing it.
+    config.lru_purge_enable  = true;
+    config.max_open_sockets  = 13;   // httpd hard-caps at LWIP_MAX_SOCKETS - 3
 
     esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) return err;
 
-    httpd_register_uri_handler(s_server, &URI_INDEX);
-    httpd_register_uri_handler(s_server, &URI_STYLE);
-    httpd_register_uri_handler(s_server, &URI_APP_JS);
+    // Register root first (exact match), then the wildcard catch-all.
+    // ESP-IDF's URI dispatcher picks the first registered matching
+    // handler.
+    httpd_register_uri_handler(s_server, &URI_ROOT);
+    httpd_register_uri_handler(s_server, &URI_ANY);
 
-    ESP_LOGI(TAG, "HTTP server up on port 80");
+    ESP_LOGI(TAG, "HTTP server up on port 80 (wildcard handler, %u static assets)",
+             (unsigned)STATIC_ASSET_COUNT);
     return ESP_OK;
 }
 
@@ -221,6 +318,15 @@ static void tear_down_server(void) {
 }
 
 static void tear_down_ap(void) {
+    // DNS server first — it holds a UDP socket bound to the netif; close
+    // it before esp_netif_destroy_default_wifi() pulls lwIP out from
+    // under it.
+    dns_server_stop();
+    if (s_ap_evt_handler) {
+        esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                              s_ap_evt_handler);
+        s_ap_evt_handler = NULL;
+    }
     esp_wifi_stop();
     esp_wifi_deinit();
     if (s_ap_netif) {
@@ -243,6 +349,13 @@ static void enter_active(void) {
         m.payload.error.code = 6;   // ERR_CODE_WIFI_AP per AGENTS.md
         bus_publish(&m);
         return;
+    }
+    // DNS hijack is best-effort: if it fails to bind (EADDRINUSE etc.)
+    // we still have a usable AP + server — the owner just won't get
+    // the captive modal on older phones, same UX as RFC-8910-only.
+    if (dns_server_start() != ESP_OK) {
+        ESP_LOGW(TAG, "DNS hijack failed to start — continuing without it "
+                      "(captive modal will rely on DHCP option 114 only)");
     }
     s_state = WEBUI_ACTIVE;
     // Announce mode change so controls/playback/leds can react.

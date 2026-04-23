@@ -65,7 +65,9 @@ Anything that's meaningless without this exact unit lives in NVS on internal fla
   - Physical controls are effectively no-ops (audio is stopped, no playlist loaded) except the exit chord. Locking of volume/button input beyond that stays on the TODO list for Phase 7b.
   - Wi-Fi starts in AP mode (SSID `Mito-Setup-XXXX` with a **fresh** 4-letter random suffix each bring-up, open auth) and an HTTP management UI is served directly from the ESP32 at `http://192.168.4.1/`.
     - Fresh suffix per session is intentional: phones only auto-open the captive-portal page when the SSID is new to them. Reusing one kills the prompt for returning phones.
-    - Captive-portal discovery uses DHCP option 114 (RFC 8910) — modern iOS/Android pop the modal on connect without typing the IP. Older OSes / Windows may still need the owner to enter `192.168.4.1` manually; the DNS-hijack fallback for those is Phase 7b.
+    - Captive-portal discovery is two-pronged:
+      1. DHCP option 114 (RFC 8910) advertises the portal URL — modern iOS/Android/macOS pop the modal on connect without any DNS magic.
+      2. A tiny DNS server on the AP answers every A query with `192.168.4.1`, and the HTTP wildcard handler 302-redirects any unknown path to the portal root. This catches the classic captive-portal probes (`/hotspot-detect.html`, `/generate_204`, `/connecttest.txt`) so older OSes / Windows also get the modal.
 - Capabilities:
   - Upload audio files from the owner's device (phone, laptop).
   - Browse and delete files on the SD.

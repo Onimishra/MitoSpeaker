@@ -129,7 +129,7 @@ The product starts working here. Insert card → music plays.
 
 ---
 
-## Phase 5 — LED feedback ✅ (web pulse untested; needs Phase 7)
+## Phase 5 — LED feedback ✅
 
 Visual feedback per the full LED spec in AGENTS.md.
 
@@ -141,7 +141,7 @@ Visual feedback per the full LED spec in AGENTS.md.
 - ✅ Boot volume preview: volume bar with 500 ms fade-in. Fired once from `playback_start` after NVS volume load. Lowest priority — anything higher (including volume change during the preview) preempts.
 - ✅ Error display: `N` solid-red LEDs for code `N`, latches until power-cycle. Debug LED mirrors as solid red (error visible even if ring cable is loose).
 - ✅ Debug heartbeat: 1 Hz dim-white blink on the on-board LED when running.
-- ✅ Web-mode breathing blue pulse (2 s period). Subscriber wired; publisher is Phase 7.
+- ✅ Web-mode breathing blue pulse (2 s period). Publisher landed in Phase 7a; hardware-verified Apr 2026 alongside the AP bring-up.
 - ✅ Error publishes wired from `main.c` startup: NVS, SD mount, audio init, RFID init → codes 7 / 1 / 3 / 4.
 - ✅ Hardware verification (Apr 2026): boot preview, volume bar with 0–5 % fine-grain ramp + half-step bar above 5 %, track-identity palette, error codes + debug-LED mirror, 1 s green boot burst. Web-mode pulse subscriber wired but untested until Phase 7 publishes it.
   - *Wiring note logged:* the ring must share the ESP32's 5 V / VBUS rail, NOT the amp's supply. Shared rail with the amp causes audible crackle from WS2812 data-line HF noise. Production star-topology planning captured in `memory/project_speaker_bringup.md`.
@@ -194,9 +194,19 @@ Biggest standalone chunk; split into sub-phases.
 - ✅ Hardware verification (Apr 2026): entry chord brings up AP with fresh `Mito-Setup-XXXX` suffix each session, DHCP hands out `192.168.4.2` to the phone, placeholder page serves at `http://192.168.4.1/`, exit chord tears AP down cleanly, card re-insert after exit re-triggers playback via a normal RFID insert event (no auto-resume by design; see `on_web_mode_exited`).
 - ✅ RFC 8910 captive-portal DHCP option (114) set post-bring-up — modern iOS/Android pop the modal without needing the DNS hijack; older OSes still need type-in. DNS hijack deferred to 7b.
 
-### 7b — Captive portal + proper static handler ⬜
-- ⬜ Captive-portal DNS so phones open the UI on AP connect without typing the IP.
-- ⬜ Proper static-file handler (MIME types, better caching headers, generic path resolver) in place of the three hand-wired URI handlers from 7a.
+### 7b — Captive portal + proper static handler ✅
+- ✅ Captive-portal DNS hijack (`src/webui/dns_server.{c,h}`) — UDP server on :53 that answers every A query with `192.168.4.1` and returns ANCOUNT=0 for AAAA / MX / TXT so clients don't stall on non-A retries. Lifecycle is wired into `enter_active`/`tear_down_ap`; best-effort — if bind fails we still have an AP.
+- ✅ Wildcard URI handler (`handle_any`) backed by a static-asset table; unknown paths serve `index.html` with 200 OK (not a 302 redirect — see next point).
+- ✅ `req->uri` query-string tolerance — table lookup compares the path portion only, so cache-buster params don't break matching.
+- ✅ Captive-modal content must be a single self-contained HTML response: 302 redirects produced flaky "works once, black next time, doesn't open third time" behaviour in iOS's Captive Network Assistant, and the CNA sandbox unreliably loads external `<link>` / `<script>` subresources. Phase 7b's placeholder inlines all CSS into `index.html`; `style.css` and `app.js` stay as embedded assets so the same folder works in real Safari + for Phase 9's SPA rework.
+- ✅ Socket pool sizing: `CONFIG_LWIP_MAX_SOCKETS=16` in `sdkconfig.defaults` + `max_open_sockets=13` + `lru_purge_enable=true` in the httpd config. Without this the default 10 / 7 combo hit `accept: errno 23` (ENFILE) under iOS's captive-probe traffic. Note: PlatformIO caches `sdkconfig.<env>` — changes to `sdkconfig.defaults` alone don't propagate; patch both files or delete the env-specific one.
+- ✅ Captive-portal advertisement order: `esp_netif_dhcps_option(ESP_NETIF_CAPTIVEPORTAL_URI, ...)` must be called BEFORE `esp_wifi_start()`. Post-start races the DHCP auto-start and returns `ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED` (would-be silent-ish except we log-warn).
+- ✅ Wi-Fi event listener: `WIFI_EVENT_AP_START` / `..._STACONNECTED` / `..._STADISCONNECTED` registered per bring-up and unregistered on teardown. Log shows ~10 ms between `esp_wifi_start()` returning and real beacon broadcast; confirms phone-side scan latency (not firmware) is what causes "AP visible only after a while" UX.
+- ✅ Hardware verification (Apr 2026): captive modal pops and renders the placeholder page fully styled on iPhone; station join/leave events log cleanly; exit chord tears DNS + AP + event handler down cleanly.
+
+### 7b follow-up / open TODO
+- Lock volume knob + play/pause during web mode. Controls transitions to `LOCKED` on `MSG_WEB_MODE_ENTERED` (hardware-observed: `controls: state NORMAL -> LOCKED`, and UP/CLICK events during LOCKED are not re-published). Looks correct in logs, but hasn't been exhaustively exercised. Revisit if any action starts bleeding through during 7c/7d testing.
+- "AP not visible for a while" on phone side — confirmed in 7b as phone scan cadence, not firmware. Optional future refinement: only rotate SSID if last session ended >N s ago, so quick re-entries reconnect instantly (at the cost of captive modal not re-popping for those). Not implementing now — user's stated preference in 7a was rotate-every-session.
 
 ### 7c — JSON API ⬜
 - ⬜ `GET /api/tracks` — list files on SD.

@@ -11,3 +11,12 @@ CONFIG_FATFS_MAX_LFN=255
 # that sometimes run inside software-timer callbacks (volume debounce
 # saves volume to NVS; nvs_commit alone wants ~3 KB). Bump to 4 KB.
 CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096
+
+# lwIP socket pool. Default 10 leaves esp_http_server with at most 7
+# client sockets (httpd caps its own pool at LWIP_MAX_SOCKETS-3), which
+# captive-portal iOS devices burn through during their probe storm —
+# leading to `accept: errno 23` (ENFILE) and the "modal works once,
+# then goes black, then doesn't open" failure mode seen in Phase 7b
+# bring-up. 16 gives httpd room for 13 TCP sockets plus our UDP DNS
+# hijack plus a safety margin.
+CONFIG_LWIP_MAX_SOCKETS=16
