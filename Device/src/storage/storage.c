@@ -220,57 +220,67 @@ static const uint8_t SELFTEST_UID[]      = { 0xFF, 0xFF, 0xFF, 0xFF };
 static const uint8_t SELFTEST_UID_LEN    = 4;
 static const char   *SELFTEST_PLAYLIST   = "SelfTest";
 
+// Dev convenience: if the SelfTest playlist is empty, fill it with the first
+// N indexed tracks so Phase 4 testing doesn't require a web UI. Harmless
+// on all subsequent boots (playlist is no longer empty, skipped). Remove
+// when Phase 7 web UI lands and the user can populate playlists properly.
+#define DEV_SEED_SELFTEST_TRACKS     1
+#define DEV_SEED_MAX_TRACKS          8
+
+static void dev_seed_selftest_tracks_if_empty(uint16_t playlist_id) {
+#if DEV_SEED_SELFTEST_TRACKS
+    uint16_t track_count = 0;
+    if (content_get_playlist_info(playlist_id, NULL, 0, &track_count, NULL) != ESP_OK) return;
+    if (track_count > 0) return;
+
+    int added = 0;
+    track_info_t t;
+    for (uint16_t i = 0; i < DEV_SEED_MAX_TRACKS; i++) {
+        if (content_get_track(i, &t) != ESP_OK) break;
+        if (content_add_track_to_playlist(playlist_id, t.path) == ESP_OK) added++;
+    }
+    if (added > 0) {
+        ESP_LOGI(TAG, "self-test: dev-seeded SelfTest with %d indexed track(s)", added);
+    } else {
+        ESP_LOGW(TAG, "self-test: SelfTest is empty and no tracks indexed; drop .mp3 files in /sdcard/music/");
+    }
+#else
+    (void)playlist_id;
+#endif
+}
+
 // First boot: create a test playlist and bind the synthetic UID.
 // Subsequent boots: find them and verify the binding still resolves.
-// Proves content_init() loaded state correctly AND that previously saved
-// state persisted through power-cycle + remount + JSON round-trip.
+// Also (dev) ensures the playlist has tracks so card-tap testing works.
 static esp_err_t content_self_test(void) {
     uint16_t bound = content_playlist_for_card(SELFTEST_UID, SELFTEST_UID_LEN);
+    uint16_t playlist_id = CONTENT_INVALID_ID;
+
     if (bound != CONTENT_INVALID_ID) {
         char name[CONTENT_MAX_NAME_LEN] = {0};
-        if (content_get_playlist_info(bound, name, sizeof(name), NULL, NULL) == ESP_OK &&
-            strcmp(name, SELFTEST_PLAYLIST) == 0) {
-            ESP_LOGI(TAG, "self-test OK: FF:FF:FF:FF -> playlist %u (%s) (persisted)",
-                     bound, name);
-            return ESP_OK;
+        if (content_get_playlist_info(bound, name, sizeof(name), NULL, NULL) != ESP_OK ||
+            strcmp(name, SELFTEST_PLAYLIST) != 0) {
+            ESP_LOGE(TAG, "self-test: UID bound to playlist %u but name mismatch", bound);
+            return ESP_FAIL;
         }
-        ESP_LOGE(TAG, "self-test: UID bound to playlist %u but name mismatch", bound);
-        return ESP_FAIL;
+        ESP_LOGI(TAG, "self-test OK: FF:FF:FF:FF -> playlist %u (%s) (persisted)", bound, name);
+        playlist_id = bound;
+    } else {
+        uint16_t new_id = 0;
+        esp_err_t err = content_create_playlist(SELFTEST_PLAYLIST, &new_id);
+        if (err != ESP_OK) return err;
+        err = content_bind_card(SELFTEST_UID, SELFTEST_UID_LEN, new_id);
+        if (err != ESP_OK) return err;
+        ESP_LOGI(TAG, "self-test: first boot, seeded playlist %u (%s) with UID FF:FF:FF:FF",
+                 new_id, SELFTEST_PLAYLIST);
+        playlist_id = new_id;
     }
 
-    // First boot — create.
-    uint16_t new_id = 0;
-    esp_err_t err = content_create_playlist(SELFTEST_PLAYLIST, &new_id);
-    if (err != ESP_OK) return err;
-    err = content_bind_card(SELFTEST_UID, SELFTEST_UID_LEN, new_id);
-    if (err != ESP_OK) return err;
-    ESP_LOGI(TAG, "self-test: first boot, seeded playlist %u (%s) with UID FF:FF:FF:FF; reboot to verify persistence",
-             new_id, SELFTEST_PLAYLIST);
+    dev_seed_selftest_tracks_if_empty(playlist_id);
     return ESP_OK;
 }
 
 // --------------------------- task body ---------------------------
-
-// Temporary Phase 2 verification helper: on card insert, resolve which
-// playlist (if any) it's bound to and log it. Phase 4 hands this over to
-// the playback actor; once that's live, remove this subscription.
-static void handle_card_inserted(const msg_t *m) {
-    uint16_t pid = content_playlist_for_card(m->payload.card.uid, m->payload.card.len);
-    char uid_str[CONTENT_MAX_UID_LEN * 3];
-    size_t off = 0;
-    for (uint8_t i = 0; i < m->payload.card.len && off + 3 < sizeof(uid_str); i++) {
-        off += snprintf(uid_str + off, sizeof(uid_str) - off, "%02X%s",
-                        m->payload.card.uid[i],
-                        (i + 1 < m->payload.card.len) ? ":" : "");
-    }
-    if (pid == CONTENT_INVALID_ID) {
-        ESP_LOGI(TAG, "card %s -> no binding yet", uid_str);
-    } else {
-        char name[CONTENT_MAX_NAME_LEN] = {0};
-        content_get_playlist_info(pid, name, sizeof(name), NULL, NULL);
-        ESP_LOGI(TAG, "card %s -> playlist %u (%s)", uid_str, pid, name);
-    }
-}
 
 static void storage_task(void *arg) {
     (void)arg;
@@ -290,9 +300,6 @@ static void storage_task(void *arg) {
                 }
                 break;
             }
-            case MSG_RFID_CARD_INSERTED:
-                handle_card_inserted(&msg);
-                break;
             default:
                 ESP_LOGW(TAG, "unexpected msg kind %d", (int)msg.kind);
                 break;
@@ -325,12 +332,11 @@ esp_err_t storage_start(void) {
     // mounted on a PC, and so the indexer's opendir doesn't fail on boot.
     (void)ensure_dir(STORAGE_MOUNT_POINT "/music");
 
-    // Subscribe BEFORE content_self_test so its seeding mutators' save
-    // requests land in our queue — the task we start at the end of this
-    // function will drain them. (Content_init writes defaults directly,
-    // not via the bus, so it's safe to run either before or after.)
+    // Subscribe BEFORE any mutator runs so seed-time save requests land
+    // in our queue — the task we start at the end of this function will
+    // drain them. content_init writes defaults directly, not via the bus,
+    // so it's safe either way, but reindex + self_test below use mutators.
     bus_subscribe(MSG_STATE_SAVE_REQUEST, s_queue);
-    bus_subscribe(MSG_RFID_CARD_INSERTED, s_queue);  // temporary: Phase 2 visibility
 
     // Load all JSON collections into RAM (creates empty defaults if missing).
     err = content_init();
@@ -340,16 +346,9 @@ esp_err_t storage_start(void) {
         return err;
     }
 
-    err = content_self_test();
-    if (err != ESP_OK) {
-        set_state(STORAGE_STATE_ERROR);
-        return err;
-    }
-
     // Reconcile tracks.json with whatever .mp3 files actually live under
-    // /sdcard/music/. Synchronous today (boot blocked for the duration of
-    // the scan); if this turns out to be slow on real collections we can
-    // move it to a one-shot task in the future.
+    // /sdcard/music/. Runs BEFORE self_test so the self-test's dev seed
+    // path can pull from the freshly-indexed track list.
     int added = 0, removed = 0;
     err = content_reindex_tracks(&added, &removed);
     if (err != ESP_OK) {
@@ -358,6 +357,12 @@ esp_err_t storage_start(void) {
         ESP_LOGI(TAG, "reindex: +%d -%d tracks", added, removed);
     } else {
         ESP_LOGI(TAG, "reindex: no changes");
+    }
+
+    err = content_self_test();
+    if (err != ESP_OK) {
+        set_state(STORAGE_STATE_ERROR);
+        return err;
     }
 
     set_state(STORAGE_STATE_READY);

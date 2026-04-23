@@ -6,6 +6,7 @@
 #include "controls.h"
 #include "leds.h"
 #include "messages.h"
+#include "playback.h"
 #include "rfid.h"
 #include "storage.h"
 
@@ -14,6 +15,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs_flash.h"
 
 static const char *TAG = "main";
 
@@ -26,6 +28,17 @@ void app_main(void) {
     vTaskDelay(pdMS_TO_TICKS(3000));
 
     ESP_LOGI(TAG, "Mito firmware booting");
+
+    // NVS partition — used by playback for volume persistence today; Wi-Fi
+    // will join later. First-boot (or corruption / version mismatch) gets
+    // an erase-and-retry so the device isn't bricked on fresh flash.
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES ||
+        nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        nvs_err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(nvs_err);
 
     // Default event loop is needed by libraries that emit events via
     // esp_event (abobija/rc522 is the current consumer; Wi-Fi will join
@@ -63,12 +76,18 @@ void app_main(void) {
         ESP_LOGE(TAG, "audio_start failed: %s", esp_err_to_name(audio_err));
     }
 
+    // playback orchestrates the others; has to come after storage/audio/rfid/
+    // controls so its subscribers find their publishers up and running.
+    esp_err_t playback_err = playback_start();
+    if (playback_err != ESP_OK) {
+        ESP_LOGE(TAG, "playback_start failed: %s", esp_err_to_name(playback_err));
+    }
+
     // Phase 0 smoke test stays in for now: confirms bus + leds are alive.
     vTaskDelay(pdMS_TO_TICKS(500));
     msg_t m = { .kind = MSG_TEST_BLINK };
     bus_publish(&m);
 
-    ESP_LOGI(TAG, "Phase 1 boot complete; main idle");
-    // Future: rfid_start(), audio_start(), playback_start(), power_start(),
-    // webui_start_lazy() added as each phase lands.
+    ESP_LOGI(TAG, "boot complete; main idle");
+    // Future phases: power_start(), webui_start_lazy().
 }

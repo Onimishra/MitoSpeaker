@@ -1,0 +1,465 @@
+// playback.c — session orchestrator.
+//
+// Subscribes to: MSG_RFID_CARD_INSERTED / _REMOVED, MSG_BTN_NEXT/PREV_PRESSED,
+// MSG_ENC_SHORT_PRESS, MSG_ENC_ROTATED, MSG_AUDIO_TRACK_ENDED,
+// MSG_AUDIO_POSITION_TICK.
+//
+// Publishes: MSG_AUDIO_PLAY / PAUSE / RESUME / STOP / SET_VOLUME plus
+// MSG_STATE_SAVE_REQUEST on the persistence triggers listed in AGENTS.md.
+//
+// State machine:
+//   IDLE              → no card present, nothing playing
+//   PLAYING           → audio actor actively decoding to I2S
+//   PAUSED            → mid-track pause; audio decoder state preserved
+//   TRACK_BOUNDARY    → finished a track with auto_advance=off; track
+//                        index already advanced to the *pending* track
+//   END_OF_PLAYLIST   → last track of the playlist finished
+//
+// Volume is owned by this actor (not audio). Persisted to NVS on a 5 s
+// debounce so the kid-nightmare scenario (silent bedtime → reboot →
+// full-blast default) doesn't happen.
+
+#include "playback.h"
+
+#include "bus.h"
+#include "content.h"
+#include "messages.h"
+
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "freertos/timers.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+
+#include <stdio.h>
+#include <string.h>
+
+// --------------------------- configuration ---------------------------
+
+#define PLAYBACK_QUEUE_DEPTH       16
+#define PLAYBACK_TASK_STACK      4096
+#define PLAYBACK_TASK_PRIO          5
+#define PLAYBACK_TASK_CORE          1
+
+#define PREV_THRESHOLD_MS        5000   // AGENTS.md: <5s → prev track, ≥5s → restart
+#define DEFAULT_VOLUME_PERCENT     50
+#define VOL_BIG_STEP                5
+#define VOL_SMALL_STEP              1
+#define VOL_SMALL_STEP_BOUNDARY     5   // under this, use small steps
+
+#define VOL_NVS_NAMESPACE         "mito"
+#define VOL_NVS_KEY               "volume"
+#define VOL_DEBOUNCE_MS          5000
+
+static const char *TAG = "playback";
+
+// --------------------------- state ---------------------------
+
+typedef enum {
+    PB_IDLE,
+    PB_PLAYING,
+    PB_PAUSED,
+    PB_TRACK_BOUNDARY,
+    PB_END_OF_PLAYLIST,
+} pb_state_t;
+
+static QueueHandle_t  s_queue;
+static TimerHandle_t  s_vol_debounce;
+static pb_state_t     s_state = PB_IDLE;
+
+// Current session.
+static uint16_t           s_playlist_id   = CONTENT_INVALID_ID;
+static uint16_t           s_track_index   = 0;
+static uint16_t           s_track_count   = 0;
+static uint32_t           s_position_ms   = 0;
+static playlist_config_t  s_config        = {0};
+
+// Currently-inserted card (informational; informs dev-bind).
+static uint8_t s_card_uid[CONTENT_MAX_UID_LEN];
+static uint8_t s_card_len = 0;
+
+// Volume (0..100). NVS-persisted with a debounce.
+static int  s_volume_percent    = DEFAULT_VOLUME_PERCENT;
+static bool s_volume_nvs_dirty  = false;
+
+static const char *state_name(pb_state_t s) {
+    switch (s) {
+        case PB_IDLE:            return "IDLE";
+        case PB_PLAYING:         return "PLAYING";
+        case PB_PAUSED:          return "PAUSED";
+        case PB_TRACK_BOUNDARY:  return "TRACK_BOUNDARY";
+        case PB_END_OF_PLAYLIST: return "END_OF_PLAYLIST";
+        default:                 return "?";
+    }
+}
+
+static void set_state(pb_state_t next) {
+    if (next == s_state) return;
+    ESP_LOGI(TAG, "state %s -> %s", state_name(s_state), state_name(next));
+    s_state = next;
+}
+
+// --------------------------- formatting helpers ---------------------------
+
+static void format_uid_colon(const uint8_t *uid, uint8_t len, char *out, size_t sz) {
+    size_t off = 0;
+    for (uint8_t i = 0; i < len && off + 3 < sz; i++) {
+        off += snprintf(out + off, sz - off, "%02X%s", uid[i],
+                        (i + 1 < len) ? ":" : "");
+    }
+}
+
+static void format_uid_hex(const uint8_t *uid, uint8_t len, char *out, size_t sz) {
+    size_t off = 0;
+    for (uint8_t i = 0; i < len && off + 2 < sz; i++) {
+        off += snprintf(out + off, sz - off, "%02X", uid[i]);
+    }
+}
+
+// --------------------------- volume ---------------------------
+
+static void publish_volume(void) {
+    msg_t m = { .kind = MSG_AUDIO_SET_VOLUME };
+    m.payload.volume.level = (uint8_t)s_volume_percent;
+    bus_publish(&m);
+}
+
+// Apply N encoder detents, one at a time, so the small/large step boundary
+// behaves correctly on a single rotation that crosses it.
+static void adjust_volume(int detents) {
+    int direction = (detents > 0) ? 1 : -1;
+    int count     = (detents > 0) ? detents : -detents;
+
+    for (int i = 0; i < count; i++) {
+        int step;
+        if (direction > 0) {
+            // going up: use small steps while strictly below the boundary
+            step = (s_volume_percent < VOL_SMALL_STEP_BOUNDARY) ? VOL_SMALL_STEP : VOL_BIG_STEP;
+        } else {
+            // going down: use small steps when at or below the boundary
+            // (so 5 → 4 is a small step, not 5 → 0)
+            step = (s_volume_percent <= VOL_SMALL_STEP_BOUNDARY) ? VOL_SMALL_STEP : VOL_BIG_STEP;
+        }
+        s_volume_percent += direction * step;
+        if (s_volume_percent < 0)   s_volume_percent = 0;
+        if (s_volume_percent > 100) s_volume_percent = 100;
+    }
+
+    ESP_LOGI(TAG, "volume %d%%", s_volume_percent);
+    publish_volume();
+
+    // Schedule a debounced NVS write (reset the timer on every change).
+    s_volume_nvs_dirty = true;
+    xTimerReset(s_vol_debounce, 0);
+}
+
+static void volume_debounce_cb(TimerHandle_t t) {
+    (void)t;
+    if (!s_volume_nvs_dirty) return;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(VOL_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) { ESP_LOGW(TAG, "nvs_open: %s", esp_err_to_name(err)); return; }
+    err = nvs_set_u8(h, VOL_NVS_KEY, (uint8_t)s_volume_percent);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "saved volume=%d%% to NVS", s_volume_percent);
+        s_volume_nvs_dirty = false;
+    } else {
+        ESP_LOGW(TAG, "nvs_set volume: %s", esp_err_to_name(err));
+    }
+}
+
+static void load_volume_from_nvs(void) {
+    nvs_handle_t h;
+    if (nvs_open(VOL_NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t v = DEFAULT_VOLUME_PERCENT;
+    if (nvs_get_u8(h, VOL_NVS_KEY, &v) == ESP_OK) {
+        if (v > 100) v = 100;
+        s_volume_percent = v;
+        ESP_LOGI(TAG, "loaded volume=%d%% from NVS", (int)v);
+    }
+    nvs_close(h);
+}
+
+// --------------------------- play helpers ---------------------------
+
+// Kick off audio playback for a specific track within the current playlist.
+// Always starts from the beginning of the track (Phase 4 doesn't support
+// mid-track seek; see deferred item in PLAN.md).
+static bool play_track(uint16_t index) {
+    char path[CONTENT_MAX_PATH_LEN];
+    esp_err_t err = content_get_playlist_track(s_playlist_id, index, path, sizeof(path));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "playlist %u has no track %u", s_playlist_id, index);
+        return false;
+    }
+
+    s_track_index = index;
+    s_position_ms = 0;
+
+    msg_t m = { .kind = MSG_AUDIO_PLAY };
+    strncpy(m.payload.audio_play.path, path, sizeof(m.payload.audio_play.path) - 1);
+    m.payload.audio_play.path[sizeof(m.payload.audio_play.path) - 1] = '\0';
+    m.payload.audio_play.start_ms = 0;
+    bus_publish(&m);
+
+    ESP_LOGI(TAG, "play %u/%u: %s", index + 1, s_track_count, path);
+
+    // Persistence trigger: play event.
+    content_set_playback_state(s_playlist_id, index, 0);
+
+    set_state(PB_PLAYING);
+    return true;
+}
+
+static void stop_audio_and_clear(void) {
+    msg_t m = { .kind = MSG_AUDIO_STOP };
+    bus_publish(&m);
+    s_playlist_id = CONTENT_INVALID_ID;
+    s_track_count = 0;
+    s_track_index = 0;
+    s_position_ms = 0;
+    set_state(PB_IDLE);
+}
+
+// --------------------------- card handling ---------------------------
+
+// Dev convenience: on first unknown card insert, auto-bind it to the
+// SelfTest playlist so testing doesn't require manually editing cards.json.
+// Key it off the SelfTest sentinel UID (FF:FF:FF:FF) so we discover the
+// SelfTest playlist id without hardcoding. Remove when Phase 7 web UI lands.
+#define DEV_AUTO_BIND_UNKNOWN_CARDS   1
+#if DEV_AUTO_BIND_UNKNOWN_CARDS
+static uint16_t dev_try_auto_bind(const uint8_t *uid, uint8_t len) {
+    static const uint8_t SELFTEST_UID[]   = { 0xFF, 0xFF, 0xFF, 0xFF };
+    uint16_t selftest_id = content_playlist_for_card(SELFTEST_UID, 4);
+    if (selftest_id == CONTENT_INVALID_ID) return CONTENT_INVALID_ID;
+
+    if (content_bind_card(uid, len, selftest_id) != ESP_OK) return CONTENT_INVALID_ID;
+
+    char uid_str[CONTENT_MAX_UID_LEN * 3] = {0};
+    format_uid_colon(uid, len, uid_str, sizeof(uid_str));
+    ESP_LOGI(TAG, "dev auto-bind: %s -> playlist %u (SelfTest)", uid_str, selftest_id);
+    return selftest_id;
+}
+#endif
+
+static void on_card_inserted(const msg_t *m) {
+    uint8_t len = m->payload.card.len;
+    if (len == 0 || len > CONTENT_MAX_UID_LEN) return;
+
+    memcpy(s_card_uid, m->payload.card.uid, len);
+    s_card_len = len;
+
+    char uid_str[CONTENT_MAX_UID_LEN * 3] = {0};
+    format_uid_colon(s_card_uid, s_card_len, uid_str, sizeof(uid_str));
+
+    uint16_t pid = content_playlist_for_card(s_card_uid, s_card_len);
+
+#if DEV_AUTO_BIND_UNKNOWN_CARDS
+    if (pid == CONTENT_INVALID_ID) {
+        pid = dev_try_auto_bind(s_card_uid, s_card_len);
+    }
+#endif
+
+    if (pid == CONTENT_INVALID_ID) {
+        char hex[CONTENT_MAX_UID_LEN * 2 + 1] = {0};
+        format_uid_hex(s_card_uid, s_card_len, hex, sizeof(hex));
+        ESP_LOGI(TAG, "card %s has no binding", uid_str);
+        ESP_LOGI(TAG, "  hint: edit /sdcard/mito/cards.json to add:");
+        ESP_LOGI(TAG, "    {\"uid\":\"%s\",\"playlist_id\":<id>}", hex);
+        return;
+    }
+
+    if (content_get_playlist_info(pid, NULL, 0, &s_track_count, &s_config) != ESP_OK) {
+        ESP_LOGE(TAG, "playlist %u info error", pid);
+        return;
+    }
+    if (s_track_count == 0) {
+        ESP_LOGW(TAG, "playlist %u has no tracks", pid);
+        return;
+    }
+
+    s_playlist_id = pid;
+
+    // Decide starting track based on resume_mode.
+    uint16_t start_track = 0;
+    if (s_config.resume_mode) {
+        playback_state_t st;
+        if (content_get_playback_state(pid, &st) == ESP_OK &&
+            st.track_index < s_track_count) {
+            start_track = st.track_index;
+        }
+    }
+
+    char name[CONTENT_MAX_NAME_LEN] = {0};
+    content_get_playlist_info(pid, name, sizeof(name), NULL, NULL);
+    ESP_LOGI(TAG, "card %s -> playlist %u (%s), starting at %u/%u",
+             uid_str, pid, name, start_track + 1, s_track_count);
+
+    // Make sure the audio actor has our current volume before we play.
+    publish_volume();
+    play_track(start_track);
+}
+
+static void on_card_removed(void) {
+    if (s_state == PB_IDLE) return;
+    ESP_LOGI(TAG, "card removed");
+    // Persistence trigger: card removal. Save whatever we were last doing.
+    content_set_playback_state(s_playlist_id, s_track_index, s_position_ms);
+    stop_audio_and_clear();
+    s_card_len = 0;
+}
+
+// --------------------------- button handling ---------------------------
+
+static void on_next_pressed(void) {
+    if (s_state == PB_IDLE || s_state == PB_END_OF_PLAYLIST) return;
+    uint16_t next = s_track_index + 1;
+    if (next >= s_track_count) {
+        ESP_LOGI(TAG, "already at last track");
+        return;
+    }
+    play_track(next);
+}
+
+static void on_prev_pressed(void) {
+    if (s_state == PB_IDLE || s_state == PB_END_OF_PLAYLIST) return;
+
+    if (s_state == PB_TRACK_BOUNDARY) {
+        // User wants to hear what just finished. s_track_index currently
+        // points to the *pending* track; step back one to replay the one
+        // that just ended.
+        uint16_t target = (s_track_index > 0) ? s_track_index - 1 : 0;
+        play_track(target);
+        return;
+    }
+
+    // PLAYING or PAUSED: <5s → prev track (clamped to first), ≥5s → restart.
+    if (s_position_ms < PREV_THRESHOLD_MS && s_track_index > 0) {
+        play_track(s_track_index - 1);
+    } else {
+        play_track(s_track_index);
+    }
+}
+
+static void on_play_pause_pressed(void) {
+    switch (s_state) {
+        case PB_IDLE:
+        case PB_END_OF_PLAYLIST:
+            break;
+        case PB_PLAYING: {
+            msg_t m = { .kind = MSG_AUDIO_PAUSE };
+            bus_publish(&m);
+            // Persistence trigger: pause.
+            content_set_playback_state(s_playlist_id, s_track_index, s_position_ms);
+            set_state(PB_PAUSED);
+            break;
+        }
+        case PB_PAUSED: {
+            msg_t m = { .kind = MSG_AUDIO_RESUME };
+            bus_publish(&m);
+            set_state(PB_PLAYING);
+            break;
+        }
+        case PB_TRACK_BOUNDARY:
+            // Start the pending track.
+            play_track(s_track_index);
+            break;
+    }
+}
+
+// --------------------------- audio feedback ---------------------------
+
+static void on_position_tick(const msg_t *m) {
+    s_position_ms = m->payload.position.position_ms;
+    // Don't persist every tick — event-driven saves (play, pause, track
+    // change, card removal) cover the important cases without SD wear.
+}
+
+static void on_track_ended(void) {
+    if (s_state != PB_PLAYING) return;
+
+    // Persistence trigger: track change at natural end.
+    content_set_playback_state(s_playlist_id, s_track_index, 0);
+
+    bool has_next = (s_track_index + 1 < s_track_count);
+    if (!has_next) {
+        ESP_LOGI(TAG, "end of playlist");
+        set_state(PB_END_OF_PLAYLIST);
+        return;
+    }
+
+    if (s_config.auto_advance) {
+        play_track(s_track_index + 1);
+    } else {
+        // Advance cursor but wait for user. Save state pointing at the
+        // track we're about to play.
+        s_track_index += 1;
+        s_position_ms = 0;
+        content_set_playback_state(s_playlist_id, s_track_index, 0);
+        ESP_LOGI(TAG, "track ended (auto_advance off); waiting for user, pending %u/%u",
+                 s_track_index + 1, s_track_count);
+        set_state(PB_TRACK_BOUNDARY);
+    }
+}
+
+// --------------------------- task body ---------------------------
+
+static void playback_task(void *arg) {
+    (void)arg;
+    ESP_LOGI(TAG, "task started, state=%s, volume=%d%%",
+             state_name(s_state), s_volume_percent);
+
+    // Push the persisted volume to audio so it starts at the right level
+    // once someone plays something.
+    publish_volume();
+
+    msg_t msg;
+    for (;;) {
+        if (xQueueReceive(s_queue, &msg, portMAX_DELAY) != pdTRUE) continue;
+
+        switch (msg.kind) {
+            case MSG_RFID_CARD_INSERTED:   on_card_inserted(&msg); break;
+            case MSG_RFID_CARD_REMOVED:    on_card_removed();      break;
+            case MSG_AUDIO_TRACK_ENDED:    on_track_ended();       break;
+            case MSG_AUDIO_POSITION_TICK:  on_position_tick(&msg); break;
+            case MSG_BTN_NEXT_PRESSED:     on_next_pressed();      break;
+            case MSG_BTN_PREV_PRESSED:     on_prev_pressed();      break;
+            case MSG_ENC_SHORT_PRESS:      on_play_pause_pressed(); break;
+            case MSG_ENC_ROTATED:          adjust_volume(msg.payload.rotation.delta); break;
+            default:                       break;
+        }
+    }
+}
+
+// --------------------------- public start ---------------------------
+
+esp_err_t playback_start(void) {
+    s_queue = xQueueCreate(PLAYBACK_QUEUE_DEPTH, sizeof(msg_t));
+    if (!s_queue) return ESP_ERR_NO_MEM;
+
+    s_vol_debounce = xTimerCreate("vol_save",
+                                  pdMS_TO_TICKS(VOL_DEBOUNCE_MS),
+                                  pdFALSE, NULL, volume_debounce_cb);
+    if (!s_vol_debounce) return ESP_ERR_NO_MEM;
+
+    load_volume_from_nvs();
+
+    bus_subscribe(MSG_RFID_CARD_INSERTED,  s_queue);
+    bus_subscribe(MSG_RFID_CARD_REMOVED,   s_queue);
+    bus_subscribe(MSG_AUDIO_TRACK_ENDED,   s_queue);
+    bus_subscribe(MSG_AUDIO_POSITION_TICK, s_queue);
+    bus_subscribe(MSG_BTN_NEXT_PRESSED,    s_queue);
+    bus_subscribe(MSG_BTN_PREV_PRESSED,    s_queue);
+    bus_subscribe(MSG_ENC_SHORT_PRESS,     s_queue);
+    bus_subscribe(MSG_ENC_ROTATED,         s_queue);
+
+    BaseType_t ok = xTaskCreatePinnedToCore(
+        playback_task, "playback_task", PLAYBACK_TASK_STACK, NULL,
+        PLAYBACK_TASK_PRIO, NULL, PLAYBACK_TASK_CORE);
+    return (ok == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
+}

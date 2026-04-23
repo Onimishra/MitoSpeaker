@@ -98,23 +98,32 @@ Port the speaker bring-up pipeline to read from SD instead of HTTP. Actor-style 
 
 **Verified on hardware**: ✅ plays, pauses, resumes, ends. 
 
-**Open audio-quality item deferred to a later pass:** low-level continuous crackle ("specs of dust on vinyl") during any non-zero-volume playback, uncorrelated with music content. Leading suspect is float→int16 truncation in the volume loop; see `memory/project_speaker_bringup.md` for the full triage log and the A/B test that'd confirm. Doesn't block MVP.
+**Open audio-quality item deferred to a later pass:** low-level continuous crackle ("specs of dust on vinyl") during any non-zero-volume playback, uncorrelated with music content but scaling linearly with signal amplitude. Updated diagnosis during Phase 4: NOT volume-loop truncation (would scale inversely). Likely signal-correlated noise on the ESP32's shared power rail, which the DFR1026's dedicated supply in the final build should resolve. Full triage log in `memory/project_speaker_bringup.md`. Doesn't block MVP.
 
 ---
 
-## Phase 4 — Card-to-playback wiring (MVP) ⬜
+## Phase 4 — Card-to-playback wiring (MVP) ✅
 
 The product starts working here. Insert card → music plays.
 
-- ⬜ New `playback/` actor. Subscribes to `MSG_RFID_CARD_INSERTED/REMOVED`, `MSG_BTN_*`, `MSG_ENC_*`, `MSG_AUDIO_TRACK_ENDED`, `MSG_AUDIO_POSITION_TICK`.
-- ⬜ Playlist transport state machine: `IDLE`, `PLAYING`, `PAUSED`, `END_OF_PLAYLIST`.
-- ⬜ Honors per-playlist config: `resume_mode` (beginning vs. resume), `auto_advance` (continuous vs. pause-between-tracks).
-- ⬜ Publishes state-save requests on every trigger in AGENTS.md (play, pause, track change, card removal, graceful shutdown).
-- ⬜ Button semantics wired: next, prev (<5 s → previous track; >5 s → restart current), short encoder press (play/pause).
+- ✅ New `playback/` actor. Subscribes to RFID + buttons + encoder + audio feedback; publishes `MSG_AUDIO_*` and `MSG_STATE_SAVE_REQUEST`.
+- ✅ State machine: `IDLE`, `PLAYING`, `PAUSED`, `TRACK_BOUNDARY` (between tracks with `auto_advance=off`), `END_OF_PLAYLIST`.
+- ✅ Honors per-playlist config: `resume_mode` picks saved track on insert; `auto_advance` determines whether track-end flows into next or parks at a boundary.
+- ✅ State-save triggers land on every required event: play, pause, track change (natural + skip), card removal. Graceful shutdown trigger waits for Phase 6's `power/`.
+- ✅ Button semantics: NEXT skips forward; PREV < 5 s → previous track, ≥ 5 s → restart current; encoder short-press → play / pause / resume / advance-from-boundary; encoder rotation → volume.
+- ✅ Volume stepping: 5 % above 5 %, 1 % at or below 5 % — direction-aware so `5 → 4` is fine-grained but `5 → 10` is coarse. Matches the kid-can-go-whisper-quiet requirement.
+- ✅ Volume persistence via NVS with a 5 s debounce (debounce resets on every rotation). Loaded at startup; avoids the silent-bedtime-to-full-blast-on-reboot UX disaster.
+- ✅ Phase 3's temporary subscriptions removed: `audio/` no longer listens to `MSG_ENC_*`; `storage/` no longer listens to `MSG_RFID_CARD_INSERTED`.
+- ✅ Dev conveniences (both gated, remove when web UI lands in Phase 7):
+  - `content_self_test` now seeds the `SelfTest` playlist with up to 8 indexed tracks if empty.
+  - `playback/` auto-binds an unknown card to `SelfTest` on first tap so testing doesn't require manual `cards.json` editing.
+- ✅ Hardware verified: insert card → music plays; pause/resume/next/prev all work; volume persists across reboot via NVS; resume_mode picks up last-played track. Transitions between states are pop-free after the DMA-flush-on-disable + preload-on-enable fixes.
 
-**Exit criterion:** with a pre-associated card, insertion plays the playlist. Pause/resume/skip work. State survives a power cycle (resume mode = resume).
+**Exit criterion:** with cards and music on the SD, tapping a card plays its playlist; buttons work per spec; reboot with resume_mode returns to the previous position (track-index level; mid-track seek deferred).
 
-**Hardware needed:** all of the above, plus RFID cards.
+**Deferred beyond MVP:**
+- Mid-track seek on resume (requires either CBR bitrate-based byte offset or parsing MP3 frames). Track-index-level resume is good enough for bedtime-story use.
+- Phase 3's audio-path crackle ("specs of dust on vinyl") — still open, still deferred.
 
 ---
 
@@ -236,3 +245,4 @@ These don't block any phase but should be resolved by the end of the correspondi
 - *(Apr 2026)* — Phase 2a: content model landed and verified on hardware. Storage split into actor plumbing + content data model sharing one mutex. Four JSON collections load at boot, save via `MSG_STATE_SAVE_REQUEST`. Boot self-test verifies round-trip across reboots via a sentinel `SelfTest` playlist. Caught and fixed a boot-order bug: subscription has to happen before mutators publish, otherwise their save requests fire into the void. Also added a 3 s `vTaskDelay` at the top of `app_main` for dev ergonomics (USB-CDC reconnect window); remove before shipping.
 - *(Apr 2026)* — Phase 2b: file indexer. Recursive `.mp3` scan of `/sdcard/music/`, depth-capped, case-insensitive extension match. Reconciles with in-RAM `tracks.json`, preserves any cached metadata on surviving entries, saves only if something changed. Synchronous on boot; exit path usable for the web UI / USB-MSC re-index triggers later.
 - *(Apr 2026)* — Phase 3: audio pipeline live. Single-task fread → Helix MP3 → I2S writes cleanly at typical MP3 bitrates; pause/resume/stop/volume all clean. DMA-loop-on-pause gotcha resolved by disabling I2S channel on non-PLAYING states (MAX98357A auto-silences after ~17 ms without LRC). One unresolved low-level crackle logged to the speaker-bringup memory for a later audio-quality pass; doesn't block MVP.
+- *(Apr 2026)* — Phase 4: playback orchestrator live, **MVP reached**. Card → playlist → audio, with full state machine (IDLE/PLAYING/PAUSED/TRACK_BOUNDARY/END_OF_PLAYLIST), resume_mode + auto_advance honored, prev/next semantics per AGENTS.md, volume with 1 %/5 % direction-aware stepping, NVS-persisted with 5 s debounce. Phase 3 dev hooks retired from `audio/` and `storage/`. Two new dev seeds (SelfTest auto-track-population, unknown-card auto-bind) temporarily in place until web UI. Along the way: fixed a type-pun bug in `content.c` (uint16_t capacity vs size_t* cast clobbered `playlist_config_t`; replaced with a bridge variable), bumped `CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH` to 4096 (NVS writes from the timer callback overflowed the default 2048), and cleaned up I2S enable/disable transitions with `i2s_channel_preload_data` on enable + full DMA-flush-then-wait on disable. Open crackle hypothesis updated from truncation to power-rail coupling.

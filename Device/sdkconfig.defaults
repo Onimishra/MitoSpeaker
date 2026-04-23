@@ -6,3 +6,8 @@
 # every path that doesn't conform to 8.3. Non-negotiable for this product.
 CONFIG_FATFS_LFN_HEAP=y
 CONFIG_FATFS_MAX_LFN=255
+
+# Timer daemon task stack. Default 2048 is too small for NVS operations
+# that sometimes run inside software-timer callbacks (volume debounce
+# saves volume to NVS; nvs_commit alone wants ~3 KB). Bump to 4 KB.
+CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096

@@ -22,7 +22,6 @@
 #include "audio.h"
 
 #include "bus.h"
-#include "content.h"
 #include "messages.h"
 #include "pins.h"
 
@@ -36,6 +35,7 @@
 
 #include "mp3dec.h"
 
+#include "content.h"  // only for CONTENT_MAX_PATH_LEN
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,9 +57,8 @@
 
 // Software volume default (0.0 … 1.0). MAX98357A with GAIN floating runs
 // at 9 dB internal gain; 0.5 keeps peaks under the clipping ceiling with
-// the 470 µF + 100 nF decoupling we validated during bring-up.
+// the 470 µF decoupling that proved sufficient during bring-up.
 #define AUDIO_DEFAULT_VOLUME      0.5f
-#define VOLUME_STEP_PERCENT       5
 
 static const char *TAG = "audio";
 
@@ -106,15 +105,63 @@ static const char *state_name(audio_state_t s) {
     }
 }
 
-// Toggle the I2S peripheral to match the desired state. When disabled, the
-// LRC clock stops and the MAX98357A auto-shuts down after ~17 ms so the
-// DMA doesn't loop its last-filled buffer. Safe to call redundantly —
-// tracks state internally.
+// Fill the TX DMA pool with silence before re-enabling the channel. Without
+// this, the DMA buffers still hold the last ~90 ms of audio from the
+// previous playback, and on re-enable that stale content plays back until
+// our fresh decode catches up. Preloading zeros means the initial sound is
+// a brief silence instead of a stale-audio loop. Channel must be in READY
+// (disabled) state when we call this.
+static void i2s_preload_silence(void) {
+    static const int16_t silence[256] = {0};  // 512 B; re-used across calls
+    for (int attempt = 0; attempt < 64; attempt++) {
+        size_t loaded = 0;
+        i2s_channel_preload_data(s_i2s, silence, sizeof(silence), &loaded);
+        // Docs: when bytes_loaded < size, the DMA pool is full.
+        if (loaded < sizeof(silence)) break;
+    }
+}
+
+// Fade out by pushing zeros through the DMA pool, then explicitly wait for
+// them to reach the amp, before disabling. i2s_channel_write returns once
+// the driver has accepted the bytes — which may still leave them in an
+// intermediate queue rather than in the DMA's own descriptors. A
+// vTaskDelay for one full pool's duration guarantees DMA has physically
+// clocked out any prior content to the amp before we stop the LRC clock.
+// Without this extra wait, ~1 ms of stale audio can leak through on the
+// next re-enable because disable freezes non-zero descriptor contents.
+static void i2s_flush_to_silence(void) {
+    static const int16_t silence[256] = {0};   // 512 B; re-used across calls
+    // Fill the queue with one pool's worth of zeros (~16 KB @ 16-bit stereo).
+    for (int i = 0; i < 36; i++) {
+        size_t written = 0;
+        if (i2s_channel_write(s_i2s, silence, sizeof(silence), &written,
+                              pdMS_TO_TICKS(200)) != ESP_OK) break;
+        if (written == 0) break;
+    }
+    // Now wait for DMA to actually clock those zeros out. One DMA pool is
+    // dma_desc_num(8) × dma_frame_num(512) frames / sample_rate, which at
+    // 44.1 kHz is ~93 ms; 120 ms covers that with margin. At lower sample
+    // rates this is a little short of a full pool, but it's still enough
+    // to displace whatever small residue is in the I2S TX FIFO by the
+    // time we cut the clock.
+    vTaskDelay(pdMS_TO_TICKS(120));
+}
+
+// Toggle the I2S peripheral to match the desired state. On transitions we
+// replace whatever's in the DMA pool with silence:
+//   enable:  preload zeros so the amp's first output is silence, not stale
+//            content from the previous session.
+//   disable: write zeros through and wait for them to drain to the amp, so
+//            the last thing the amp hears before LRC stops is silence, not
+//            a cut-off mid-sample.
+// Either transition takes ~100 ms; that cost buys us clean audio boundaries.
 static void i2s_set_enabled(bool enable) {
     if (s_i2s_enabled == enable) return;
     if (enable) {
+        i2s_preload_silence();
         ESP_ERROR_CHECK(i2s_channel_enable(s_i2s));
     } else {
+        i2s_flush_to_silence();
         ESP_ERROR_CHECK(i2s_channel_disable(s_i2s));
     }
     s_i2s_enabled = enable;
@@ -296,20 +343,6 @@ static bool decode_one_frame(void) {
     return true;
 }
 
-// --------------------------- Phase 3 dev helper ---------------------------
-
-// Kicks off playback of the first indexed track. Used only by the
-// temporary ENC_SHORT_PRESS handler below so we can smoke-test audio
-// without a playback actor. Drop when Phase 4 lands.
-static void dev_play_first_indexed_track(void) {
-    track_info_t t;
-    if (content_get_track(0, &t) != ESP_OK) {
-        ESP_LOGW(TAG, "no tracks indexed — drop .mp3 files in /sdcard/music/");
-        return;
-    }
-    handle_play(t.path);
-}
-
 // --------------------------- message dispatch ---------------------------
 
 static void set_volume_percent(int pct) {
@@ -336,16 +369,6 @@ static void handle_msg(const msg_t *m) {
             break;
         case MSG_AUDIO_SET_VOLUME:
             set_volume_percent((int)m->payload.volume.level);
-            break;
-
-        // ---- Phase 3 dev hooks; drop when playback/ takes over in Phase 4 ----
-        case MSG_ENC_ROTATED:
-            set_volume_percent(s_volume_percent + m->payload.rotation.delta * VOLUME_STEP_PERCENT);
-            break;
-        case MSG_ENC_SHORT_PRESS:
-            if (s_state == AUDIO_IDLE)         dev_play_first_indexed_track();
-            else if (s_state == AUDIO_PLAYING) set_state(AUDIO_PAUSED);
-            else                               set_state(AUDIO_PLAYING);
             break;
 
         default:
@@ -393,15 +416,11 @@ esp_err_t audio_start(void) {
     esp_err_t err = i2s_init();
     if (err != ESP_OK) { ESP_LOGE(TAG, "i2s_init: %s", esp_err_to_name(err)); return err; }
 
-    // Persistent control surface.
     bus_subscribe(MSG_AUDIO_PLAY,       s_queue);
     bus_subscribe(MSG_AUDIO_PAUSE,      s_queue);
     bus_subscribe(MSG_AUDIO_RESUME,     s_queue);
     bus_subscribe(MSG_AUDIO_STOP,       s_queue);
     bus_subscribe(MSG_AUDIO_SET_VOLUME, s_queue);
-    // Phase 3 dev hooks — remove when Phase 4's playback/ subscribes instead.
-    bus_subscribe(MSG_ENC_ROTATED,      s_queue);
-    bus_subscribe(MSG_ENC_SHORT_PRESS,  s_queue);
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         audio_task, "audio_task", AUDIO_TASK_STACK, NULL,

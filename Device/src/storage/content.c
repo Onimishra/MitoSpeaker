@@ -175,9 +175,15 @@ static void load_playlists(void) {
         for (int i = 0; i < n; i++) {
             cJSON *tp = cJSON_GetArrayItem(tps, i);
             if (!cJSON_IsString(tp)) continue;
-            p->track_paths = grow(p->track_paths, sizeof(char *),
-                                  p->track_count, (size_t *)&p->track_capacity);
-            if (!p->track_paths) break;
+            // Bridge variable: track_capacity is uint16_t but grow() takes
+            // size_t*. Casting directly would read/write 4 bytes into a
+            // 2-byte field (UB + clobbers adjacent struct members).
+            size_t cap = p->track_capacity;
+            char **new_paths = grow(p->track_paths, sizeof(char *),
+                                    p->track_count, &cap);
+            if (!new_paths) break;
+            p->track_paths    = new_paths;
+            p->track_capacity = (uint16_t)cap;
             p->track_paths[p->track_count++] = strdup(tp->valuestring);
         }
 
@@ -547,9 +553,13 @@ esp_err_t content_add_track_to_playlist(uint16_t id, const char *path) {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     playlist_t *p = find_playlist_locked(id);
     if (!p) { xSemaphoreGive(s_mutex); return ESP_ERR_NOT_FOUND; }
-    p->track_paths = grow(p->track_paths, sizeof(char *),
-                          p->track_count, (size_t *)&p->track_capacity);
-    if (!p->track_paths) { xSemaphoreGive(s_mutex); return ESP_ERR_NO_MEM; }
+    // See load_playlists() — uint16_t capacity can't be the target of a
+    // size_t write. Bridge through a local.
+    size_t cap = p->track_capacity;
+    char **new_paths = grow(p->track_paths, sizeof(char *), p->track_count, &cap);
+    if (!new_paths) { xSemaphoreGive(s_mutex); return ESP_ERR_NO_MEM; }
+    p->track_paths    = new_paths;
+    p->track_capacity = (uint16_t)cap;
     p->track_paths[p->track_count++] = strdup(path);
     xSemaphoreGive(s_mutex);
 
