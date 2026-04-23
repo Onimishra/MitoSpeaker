@@ -110,6 +110,19 @@ void content_get_counts(uint16_t *playlists, uint16_t *cards,
 // playlists, not this.
 esp_err_t content_get_track(uint16_t index, track_info_t *out);
 
+// Iterate playlist IDs by position. Returns ESP_ERR_NOT_FOUND when past
+// the end. Used by the web UI to build a list of all playlists — caller
+// then calls content_get_playlist_info / ..._track for each ID.
+esp_err_t content_get_playlist_id_at(uint16_t index, uint16_t *id_out);
+
+// Iterate card bindings by position. Returns ESP_ERR_NOT_FOUND when past
+// the end. Fills the UID bytes + length + which playlist the card is
+// bound to. Used by the web UI to render "cards for playlist X" views
+// (caller filters by playlist_id_out).
+esp_err_t content_get_card_at(uint16_t index,
+                              uint8_t *uid_out, uint8_t *uid_len_out,
+                              uint16_t *playlist_id_out);
+
 // Scan the SD music directory for .mp3 files and reconcile tracks.json:
 // add new paths that weren't there before, remove entries whose files no
 // longer exist. Writes tracks.json atomically if anything changed and

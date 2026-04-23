@@ -16,3 +16,10 @@
 // controls are up — playback subscribes to messages produced by all of
 // those. NVS must be initialized before this (done in main.c).
 esp_err_t playback_start(void);
+
+// Copy the UID of the currently-inserted RFID card into `uid_out`.
+// Writes the UID length to `*len_out`. Returns ESP_OK if a card is
+// present, ESP_ERR_NOT_FOUND if no card. `uid_out` must have room for
+// at least CONTENT_MAX_UID_LEN bytes. Safe to call from any task —
+// the read is guarded by a lightweight copy of the cached state.
+esp_err_t playback_get_current_card_uid(uint8_t *uid_out, uint8_t *len_out);

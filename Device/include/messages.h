@@ -55,6 +55,7 @@ typedef enum {
     // ---- web mode / lifecycle ----
     MSG_WEB_MODE_ENTERED,
     MSG_WEB_MODE_EXITED,
+    MSG_WEB_MODE_EXIT_REQUEST,  // POST /api/exit publishes this — webui/ tears down the AP
     MSG_SHUTDOWN_GRACEFUL,
     MSG_SYSTEM_READY,        // published by main.c after every actor has started; triggers the debug-LED green burst
     MSG_IDLE_TIMEOUT,        // published by idle/ at 5-min-no-activity — triggers graceful shutdown (equivalent to MSG_ENC_HELD_5S)

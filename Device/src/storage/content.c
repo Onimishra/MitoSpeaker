@@ -501,6 +501,31 @@ esp_err_t content_get_playlist_track(uint16_t id, uint16_t index,
     return err;
 }
 
+esp_err_t content_get_playlist_id_at(uint16_t index, uint16_t *id_out) {
+    if (!id_out) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    esp_err_t err = (index >= s_playlist_count) ? ESP_ERR_NOT_FOUND : ESP_OK;
+    if (err == ESP_OK) *id_out = s_playlists[index].id;
+    xSemaphoreGive(s_mutex);
+    return err;
+}
+
+esp_err_t content_get_card_at(uint16_t index,
+                              uint8_t *uid_out, uint8_t *uid_len_out,
+                              uint16_t *playlist_id_out) {
+    if (!uid_out || !uid_len_out || !playlist_id_out) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    esp_err_t err = (index >= s_card_count) ? ESP_ERR_NOT_FOUND : ESP_OK;
+    if (err == ESP_OK) {
+        card_binding_t *c = &s_cards[index];
+        memcpy(uid_out, c->uid, c->uid_len);
+        *uid_len_out = c->uid_len;
+        *playlist_id_out = c->playlist_id;
+    }
+    xSemaphoreGive(s_mutex);
+    return err;
+}
+
 esp_err_t content_get_playback_state(uint16_t id, playback_state_t *out) {
     if (!out) return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(s_mutex, portMAX_DELAY);

@@ -232,15 +232,35 @@ Biggest standalone chunk; split into sub-phases.
 - Lock volume knob + play/pause during web mode. Controls transitions to `LOCKED` on `MSG_WEB_MODE_ENTERED` (hardware-observed: `controls: state NORMAL -> LOCKED`, and UP/CLICK events during LOCKED are not re-published). Looks correct in logs, but hasn't been exhaustively exercised. Revisit if any action starts bleeding through during 7c/7d testing.
 - "AP not visible for a while" on phone side — confirmed in 7b as phone scan cadence, not firmware. Optional future refinement: only rotate SSID if last session ended >N s ago, so quick re-entries reconnect instantly (at the cost of captive modal not re-popping for those). Not implementing now — user's stated preference in 7a was rotate-every-session.
 
-### 7c — JSON API ⬜
-- ⬜ `GET /api/tracks` — list files on SD.
+### 7c — JSON API 🟡
+
+Split into three sub-phases by write risk: 7c-a (read-only + exit), 7c-b (playlist / card mutation), 7c-c (track upload + delete).
+
+#### 7c-a — Read-only + exit ✅
+- ✅ `GET /api/tracks` — array of `{path, duration_ms, sample_rate, channels}` from the indexer.
+- ✅ `GET /api/playlists` — array of `{id, name, track_count, cards[]}`.
+- ✅ `GET /api/playlists/:id` — `{id, name, tracks[], cards[], config{resume_mode, auto_advance}}`. `resume_mode` as string for readability.
+- ✅ `GET /api/current-card` — `{uid, playlist_id}`, either field nullable.
+- ✅ `POST /api/exit` — 204, publishes `MSG_WEB_MODE_EXIT_REQUEST` (new message; distinct from the chord-toggle so the semantics are unambiguous).
+- ✅ Supporting infra:
+  - `content_get_playlist_id_at(index, *id)` + `content_get_card_at(index, *uid, *len, *pid)` iteration accessors.
+  - `playback_get_current_card_uid(...)` getter + spinlock around `s_card_uid`/`s_card_len` so cross-task reads are race-safe.
+  - `src/webui/api.{h,c}` holds all JSON handlers; `webui.c` is still the lifecycle/static-file owner.
+  - cJSON for response building; heap usage flagged for revisit once real libraries (hundreds of tracks) land — stream via `httpd_resp_send_chunk` if we blow the heap.
+- ✅ Hardware verification (Apr 2026): all five endpoints serve correct JSON on phone browser; `/api/current-card` reflects insert/remove in real-time; `POST /api/exit` tears AP down cleanly.
+
+#### 7c-b — Playlist + card mutation ⬜
+- ⬜ `POST /api/playlists` — create.
+- ⬜ `PATCH /api/playlists/:id` — rename, set config (resume_mode, auto_advance).
+- ⬜ `DELETE /api/playlists/:id` — delete.
+- ⬜ `PATCH /api/playlists/:id/tracks` — reorder + add/remove.
+- ⬜ `POST /api/cards/:uid/playlist` — bind UID to playlist.
+- ⬜ `DELETE /api/cards/:uid` — unbind.
+
+#### 7c-c — Track upload + delete ⬜
 - ⬜ `POST /api/tracks` — multipart upload, streamed chunk-by-chunk directly to SD to avoid RAM buffering.
 - ⬜ `DELETE /api/tracks/:path`.
-- ⬜ `GET/POST/PATCH/DELETE /api/playlists` and `/api/playlists/:id/tracks`.
-- ⬜ `GET /api/current-card` — UID of currently-inserted card (for "associate" button).
-- ⬜ `POST /api/cards/:uid/playlist` — set association.
-- ⬜ `GET/PATCH /api/playlists/:id/config` — resume/auto-advance flags.
-- ⬜ `POST /api/exit` — the "Done" button; publishes `MSG_WEB_MODE_EXITED`.
+- ⬜ Fresh-docs check on `esp_http_server`'s multipart receive API before coding.
 
 ### 7d — UI pages ⬜
 - ⬜ Track list with upload button.

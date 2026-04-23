@@ -19,6 +19,7 @@
 
 #include "webui.h"
 
+#include "api.h"
 #include "bus.h"
 #include "dns_server.h"
 #include "messages.h"
@@ -298,9 +299,18 @@ static esp_err_t bring_up_server(void) {
     esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) return err;
 
-    // Register root first (exact match), then the wildcard catch-all.
-    // ESP-IDF's URI dispatcher picks the first registered matching
-    // handler.
+    // Order matters with wildcard URI match: specific paths first so
+    // the generic catch-all doesn't shadow them.
+    //   1. /api/* handlers (registered by api_register) — real JSON API
+    //   2. /                                             — index page
+    //   3. /*                                            — catch-all fallback
+    esp_err_t api_err = api_register(s_server);
+    if (api_err != ESP_OK) {
+        ESP_LOGE(TAG, "api_register: %s", esp_err_to_name(api_err));
+        httpd_stop(s_server);
+        s_server = NULL;
+        return api_err;
+    }
     httpd_register_uri_handler(s_server, &URI_ROOT);
     httpd_register_uri_handler(s_server, &URI_ANY);
 
@@ -394,6 +404,12 @@ static void webui_task(void *arg) {
                 else                           exit_active();
                 break;
 
+            case MSG_WEB_MODE_EXIT_REQUEST:
+                // POST /api/exit from the web UI. One-way — ignore while
+                // inactive (can't happen since httpd is down, but defensive).
+                if (s_state == WEBUI_ACTIVE) exit_active();
+                break;
+
             case MSG_SHUTDOWN_GRACEFUL:
                 // Tear down the AP so Wi-Fi is quiet before the DFR cuts
                 // the rail. No MSG_WEB_MODE_EXITED follow-up — the device
@@ -419,8 +435,9 @@ esp_err_t webui_start(void) {
     s_queue = xQueueCreate(WEBUI_QUEUE_DEPTH, sizeof(msg_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
 
-    bus_subscribe(MSG_CHORD_HELD_5S,     s_queue);
-    bus_subscribe(MSG_SHUTDOWN_GRACEFUL, s_queue);
+    bus_subscribe(MSG_CHORD_HELD_5S,         s_queue);
+    bus_subscribe(MSG_WEB_MODE_EXIT_REQUEST, s_queue);
+    bus_subscribe(MSG_SHUTDOWN_GRACEFUL,     s_queue);
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         webui_task, "webui_task", WEBUI_TASK_STACK, NULL,

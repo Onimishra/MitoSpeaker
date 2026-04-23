@@ -80,6 +80,11 @@ static playlist_config_t  s_config        = {0};
 // Currently-inserted card (informational; informs dev-bind).
 static uint8_t s_card_uid[CONTENT_MAX_UID_LEN];
 static uint8_t s_card_len = 0;
+// Guards paired reads of s_card_uid + s_card_len from other tasks
+// (e.g. webui's HTTP handlers calling playback_get_current_card_uid).
+// The playback task is the only writer; readers take the spinlock
+// just long enough to copy the 11-byte pair.
+static portMUX_TYPE s_card_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // Volume (0..100). NVS-persisted with a debounce.
 static int  s_volume_percent    = DEFAULT_VOLUME_PERCENT;
@@ -293,13 +298,17 @@ static void on_card_inserted(const msg_t *m) {
         char uid_str[CONTENT_MAX_UID_LEN * 3] = {0};
         format_uid_colon(m->payload.card.uid, len, uid_str, sizeof(uid_str));
         ESP_LOGI(TAG, "card %s inserted during web mode; playback suppressed", uid_str);
+        taskENTER_CRITICAL(&s_card_mux);
         memcpy(s_card_uid, m->payload.card.uid, len);
         s_card_len = len;
+        taskEXIT_CRITICAL(&s_card_mux);
         return;
     }
 
+    taskENTER_CRITICAL(&s_card_mux);
     memcpy(s_card_uid, m->payload.card.uid, len);
     s_card_len = len;
+    taskEXIT_CRITICAL(&s_card_mux);
 
     char uid_str[CONTENT_MAX_UID_LEN * 3] = {0};
     format_uid_colon(s_card_uid, s_card_len, uid_str, sizeof(uid_str));
@@ -357,12 +366,21 @@ static void on_card_inserted(const msg_t *m) {
 }
 
 static void on_card_removed(void) {
-    if (s_state == PB_IDLE) return;
+    if (s_state == PB_IDLE) {
+        // Still update the card state so webui sees "no card" correctly
+        // even if playback was idle when the physical remove happened.
+        taskENTER_CRITICAL(&s_card_mux);
+        s_card_len = 0;
+        taskEXIT_CRITICAL(&s_card_mux);
+        return;
+    }
     ESP_LOGI(TAG, "card removed");
     // Persistence trigger: card removal. Save whatever we were last doing.
     content_set_playback_state(s_playlist_id, s_track_index, s_position_ms);
     stop_audio_and_clear();
+    taskENTER_CRITICAL(&s_card_mux);
     s_card_len = 0;
+    taskEXIT_CRITICAL(&s_card_mux);
 }
 
 // --------------------------- button handling ---------------------------
@@ -586,6 +604,27 @@ static void playback_task(void *arg) {
             default:                       break;
         }
     }
+}
+
+// --------------------------- public queries ---------------------------
+
+// s_card_uid / s_card_len are only mutated from the playback task (in
+// on_card_inserted / on_card_removed), so a readback from another task
+// can race mid-update. We take a local copy under a brief critical
+// section — the state is tiny (11 bytes), so the critical section is
+// cheap and avoids introducing a mutex for one accessor.
+esp_err_t playback_get_current_card_uid(uint8_t *uid_out, uint8_t *len_out) {
+    if (!uid_out || !len_out) return ESP_ERR_INVALID_ARG;
+    uint8_t local_uid[CONTENT_MAX_UID_LEN];
+    uint8_t local_len;
+    taskENTER_CRITICAL(&s_card_mux);
+    local_len = s_card_len;
+    memcpy(local_uid, s_card_uid, sizeof(local_uid));
+    taskEXIT_CRITICAL(&s_card_mux);
+    if (local_len == 0) return ESP_ERR_NOT_FOUND;
+    memcpy(uid_out, local_uid, local_len);
+    *len_out = local_len;
+    return ESP_OK;
 }
 
 // --------------------------- public start ---------------------------
