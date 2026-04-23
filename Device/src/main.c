@@ -10,10 +10,12 @@
 #include "power.h"
 #include "rfid.h"
 #include "storage.h"
+#include "webui.h"
 
 #include "esp_err.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
@@ -75,6 +77,17 @@ void app_main(void) {
     // later). Has to come before any *_start() that touches it.
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
+    // esp_netif starts the lwIP TCP/IP task and initializes the netif
+    // mboxes. Must run before anything that opens a socket. webui/'s
+    // httpd_start() was crashing with "Invalid mbox" at socket() during
+    // Phase 7a bring-up because this was missing — the AP came up (you
+    // could see SSID + DHCP) but the first real TCP call asserted in
+    // tcpip_send_msg_wait_sem.
+    //
+    // Init-once here (not inside webui_start) so a future second
+    // consumer — station-mode NTP, mDNS, anything — doesn't double-init.
+    ESP_ERROR_CHECK(esp_netif_init());
+
     bus_init();
 
     // Now that the bus exists, surface any earlier errors that we couldn't
@@ -132,6 +145,15 @@ void app_main(void) {
         ESP_LOGE(TAG, "power_start failed: %s", esp_err_to_name(power_err));
     }
 
+    // webui is lazy: webui_start() just spins up the actor task and
+    // subscribes to the prev+next chord. Wi-Fi + HTTP server stay
+    // de-initialized until the chord first fires, so the ~50 KB of
+    // SoftAP RAM is only paid by owners who actually enter setup mode.
+    esp_err_t webui_err = webui_start();
+    if (webui_err != ESP_OK) {
+        ESP_LOGE(TAG, "webui_start failed: %s", esp_err_to_name(webui_err));
+    }
+
     // Announce that every actor has been kicked off. The leds actor uses
     // this to fire the on-board debug LED's one-shot green burst (and only
     // if no earlier startup latched the ring into error). Future actors
@@ -142,5 +164,4 @@ void app_main(void) {
     }
 
     ESP_LOGI(TAG, "boot complete; main idle");
-    // Future phases: webui_start_lazy().
 }

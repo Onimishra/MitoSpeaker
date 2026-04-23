@@ -60,9 +60,12 @@ Anything that's meaningless without this exact unit lives in NVS on internal fla
 ### Mode 1 — Embedded web UI (primary)
 - **Activation**: hold **prev + next simultaneously for 5 s**.
 - On entry:
-  - All playback stops.
-  - All physical controls (rotary, next, prev) are **locked** except for the exit chord. The device does nothing except serve the web UI while in this mode.
-  - Wi-Fi starts in AP mode and an HTTP management UI is served directly from the ESP32.
+  - All playback stops; current progress is persisted immediately (same flush path as graceful shutdown).
+  - Card-insert events are suppressed at the playback orchestrator — the web UI reads the current UID directly (Phase 7c) so cards don't kick off fresh playback mid-configuration.
+  - Physical controls are effectively no-ops (audio is stopped, no playlist loaded) except the exit chord. Locking of volume/button input beyond that stays on the TODO list for Phase 7b.
+  - Wi-Fi starts in AP mode (SSID `Mito-Setup-XXXX` with a **fresh** 4-letter random suffix each bring-up, open auth) and an HTTP management UI is served directly from the ESP32 at `http://192.168.4.1/`.
+    - Fresh suffix per session is intentional: phones only auto-open the captive-portal page when the SSID is new to them. Reusing one kills the prompt for returning phones.
+    - Captive-portal discovery uses DHCP option 114 (RFC 8910) — modern iOS/Android pop the modal on connect without typing the IP. Older OSes / Windows may still need the owner to enter `192.168.4.1` manually; the DNS-hijack fallback for those is Phase 7b.
 - Capabilities:
   - Upload audio files from the owner's device (phone, laptop).
   - Browse and delete files on the SD.

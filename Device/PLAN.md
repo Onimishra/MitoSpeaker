@@ -179,22 +179,24 @@ Graceful shutdown sequence. User is coding blind (no DFR1026 wired yet) and will
 
 ---
 
-## Phase 7 — Web management mode ⬜
+## Phase 7 — Web management mode 🟡
 
 Biggest standalone chunk; split into sub-phases.
 
-### 7a — Mode gate ⬜
-- ⬜ `controls/` detects prev+next held 5 s, publishes `MSG_CHORD_HELD_5S`.
-- ⬜ `webui/` subscribes, publishes `MSG_WEB_MODE_ENTERED`, starts AP.
-- ⬜ `playback/` stops on `MSG_WEB_MODE_ENTERED`.
-- ⬜ `controls/` enters LOCKED substate on `MSG_WEB_MODE_ENTERED`.
-- ⬜ `leds/` switches to blue-pulse animation on `MSG_WEB_MODE_ENTERED`.
-- ⬜ Exit via same chord or `POST /api/exit` both publish `MSG_WEB_MODE_EXITED`; each actor reverses its transition.
+### 7a — Mode gate + placeholder page ✅
+- ✅ `controls/` detects prev+next held 5 s, publishes `MSG_CHORD_HELD_5S` (delivered earlier while landing the chord primitive).
+- ✅ `webui/` subscribes, toggles AP+HTTP server, publishes `MSG_WEB_MODE_ENTERED/EXITED`.
+- ✅ `playback/` persists progress + stops audio + locks card-insert on `MSG_WEB_MODE_ENTERED`; unlocks on `MSG_WEB_MODE_EXITED` (no auto-resume — owner reseats card or taps play).
+- ✅ `leds/` already subscribed to `MSG_LED_WEB_MODE_PULSE` / `MSG_LED_CLEAR` from Phase 5; `webui/` is now the publisher.
+- ✅ SPA assets embedded via `EMBED_FILES` (placeholder `index.html` + `style.css` + `app.js` under `Device/webui/`, also runnable via `python3 -m http.server 8000` so UI iteration doesn't require a flash).
+- ✅ AP SSID "Mito-Setup-XXXX" with a **fresh** 4-letter random suffix per bring-up (so phones treat it as a new SSID and re-open the captive portal each session). Open auth.
+- ✅ Graceful-shutdown teardown: `webui/` collapses AP on `MSG_SHUTDOWN_GRACEFUL` so Wi-Fi is quiet before the DFR cuts the rail.
+- ✅ Hardware verification (Apr 2026): entry chord brings up AP with fresh `Mito-Setup-XXXX` suffix each session, DHCP hands out `192.168.4.2` to the phone, placeholder page serves at `http://192.168.4.1/`, exit chord tears AP down cleanly, card re-insert after exit re-triggers playback via a normal RFID insert event (no auto-resume by design; see `on_web_mode_exited`).
+- ✅ RFC 8910 captive-portal DHCP option (114) set post-bring-up — modern iOS/Android pop the modal without needing the DNS hijack; older OSes still need type-in. DNS hijack deferred to 7b.
 
-### 7b — HTTP server + static UI ⬜
-- ⬜ Bundle SPA assets (vanilla HTML/CSS + minimal JS — no framework) into `EMBED_FILES` or LittleFS partition.
-- ⬜ `esp_http_server` serves static assets and JSON API.
-- ⬜ Captive-portal DNS so phones open the UI on AP connect.
+### 7b — Captive portal + proper static handler ⬜
+- ⬜ Captive-portal DNS so phones open the UI on AP connect without typing the IP.
+- ⬜ Proper static-file handler (MIME types, better caching headers, generic path resolver) in place of the three hand-wired URI handlers from 7a.
 
 ### 7c — JSON API ⬜
 - ⬜ `GET /api/tracks` — list files on SD.

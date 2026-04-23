@@ -85,6 +85,12 @@ static uint8_t s_card_len = 0;
 static int  s_volume_percent    = DEFAULT_VOLUME_PERCENT;
 static bool s_volume_nvs_dirty  = false;
 
+// Web-management mode takes precedence over playback input. When active,
+// card insertion / removal and any button / encoder events are ignored by
+// the orchestrator so the owner can calmly configure the device without
+// accidentally kicking off fresh playback.
+static bool s_web_mode_active = false;
+
 static const char *state_name(pb_state_t s) {
     switch (s) {
         case PB_IDLE:            return "IDLE";
@@ -280,6 +286,18 @@ static void on_card_inserted(const msg_t *m) {
     uint8_t len = m->payload.card.len;
     if (len == 0 || len > CONTENT_MAX_UID_LEN) return;
 
+    // During web mode the UI cares about the current UID (so the owner
+    // can bind it to a playlist) but we shouldn't start playback. The
+    // web UI reads the card directly via the JSON API in Phase 7c.
+    if (s_web_mode_active) {
+        char uid_str[CONTENT_MAX_UID_LEN * 3] = {0};
+        format_uid_colon(m->payload.card.uid, len, uid_str, sizeof(uid_str));
+        ESP_LOGI(TAG, "card %s inserted during web mode; playback suppressed", uid_str);
+        memcpy(s_card_uid, m->payload.card.uid, len);
+        s_card_len = len;
+        return;
+    }
+
     memcpy(s_card_uid, m->payload.card.uid, len);
     s_card_len = len;
 
@@ -459,6 +477,36 @@ static void on_shutdown_graceful(void) {
     set_state(PB_SHUTTING_DOWN);
 }
 
+// Web-management mode entry: save current progress and stop audio so the
+// device is quiet and future card insertions are suppressed (handled via
+// the s_web_mode_active flag checked in on_card_inserted/removed and the
+// button/encoder handlers below as they adopt the check). We persist
+// state eagerly here for the same reason on_shutdown_graceful does — the
+// owner may cut power from the web UI (Phase 7c) or just yank the
+// battery, and the normal 5 s volume debounce can't guarantee a flush.
+static void on_web_mode_entered(void) {
+    ESP_LOGI(TAG, "web mode entered — pausing playback, locking input");
+    if (s_state == PB_PLAYING || s_state == PB_PAUSED || s_state == PB_TRACK_BOUNDARY) {
+        content_set_playback_state(s_playlist_id, s_track_index, s_position_ms);
+    }
+    if (s_volume_nvs_dirty) {
+        xTimerStop(s_vol_debounce, 0);
+        volume_debounce_cb(NULL);
+    }
+    // Tear audio down cleanly — this also flushes I2S to silence so the
+    // AP bring-up isn't accompanied by a DMA-loop click.
+    stop_audio_and_clear();
+    s_web_mode_active = true;
+}
+
+static void on_web_mode_exited(void) {
+    ESP_LOGI(TAG, "web mode exited — unlocking input");
+    s_web_mode_active = false;
+    // Don't auto-resume. The owner may have just re-bound the currently
+    // inserted card to a new playlist; they'll lift and re-seat the card
+    // (or tap play) to kick playback off with the new binding.
+}
+
 static void on_track_ended(void) {
     if (s_state != PB_PLAYING) return;
 
@@ -533,6 +581,8 @@ static void playback_task(void *arg) {
             case MSG_ENC_SHORT_PRESS:      on_play_pause_pressed(); break;
             case MSG_ENC_ROTATED:          adjust_volume(msg.payload.rotation.delta); break;
             case MSG_SHUTDOWN_GRACEFUL:    on_shutdown_graceful(); break;
+            case MSG_WEB_MODE_ENTERED:     on_web_mode_entered();  break;
+            case MSG_WEB_MODE_EXITED:      on_web_mode_exited();   break;
             default:                       break;
         }
     }
@@ -560,6 +610,8 @@ esp_err_t playback_start(void) {
     bus_subscribe(MSG_ENC_SHORT_PRESS,     s_queue);
     bus_subscribe(MSG_ENC_ROTATED,         s_queue);
     bus_subscribe(MSG_SHUTDOWN_GRACEFUL,   s_queue);
+    bus_subscribe(MSG_WEB_MODE_ENTERED,    s_queue);
+    bus_subscribe(MSG_WEB_MODE_EXITED,     s_queue);
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         playback_task, "playback_task", PLAYBACK_TASK_STACK, NULL,
