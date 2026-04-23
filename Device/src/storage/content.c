@@ -26,6 +26,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -615,19 +616,37 @@ esp_err_t content_set_playlist_config(uint16_t id, playlist_config_t cfg) {
     return err;
 }
 
+// Remove *every* binding matching this UID. Returns how many entries
+// were removed. Caller holds the mutex. Used by both bind (to enforce
+// the one-card-one-playlist invariant before appending) and unbind.
+// The "every" matters: if cards.json ever acquires a duplicate (stale
+// state, manual edit, past bug), this cleans it up on the next touch.
+static size_t remove_card_entries_locked(const uint8_t *uid, uint8_t uid_len) {
+    size_t removed = 0;
+    for (size_t i = 0; i < s_card_count; /* advance in body */) {
+        if (s_cards[i].uid_len == uid_len &&
+            memcmp(s_cards[i].uid, uid, uid_len) == 0) {
+            memmove(&s_cards[i], &s_cards[i + 1],
+                    (s_card_count - i - 1) * sizeof(card_binding_t));
+            s_card_count--;
+            removed++;
+        } else {
+            i++;
+        }
+    }
+    return removed;
+}
+
 esp_err_t content_bind_card(const uint8_t *uid, uint8_t uid_len, uint16_t playlist_id) {
     if (!uid || uid_len == 0 || uid_len > CONTENT_MAX_UID_LEN) return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    // Replace existing binding if the UID already exists.
-    for (size_t i = 0; i < s_card_count; i++) {
-        if (s_cards[i].uid_len == uid_len &&
-            memcmp(s_cards[i].uid, uid, uid_len) == 0) {
-            s_cards[i].playlist_id = playlist_id;
-            xSemaphoreGive(s_mutex);
-            request_save(CONTENT_COLL_CARDS);
-            return ESP_OK;
-        }
-    }
+
+    // Enforce "one card, one playlist": remove any existing binding(s)
+    // for this UID before appending the new one. Handles rebind (old
+    // playlist_id) AND the edge case where somehow there were >1 stale
+    // entries for this UID (only one survives after this call).
+    remove_card_entries_locked(uid, uid_len);
+
     s_cards = grow(s_cards, sizeof(card_binding_t),
                    s_card_count, &s_card_capacity);
     if (!s_cards) { xSemaphoreGive(s_mutex); return ESP_ERR_NO_MEM; }
@@ -638,6 +657,143 @@ esp_err_t content_bind_card(const uint8_t *uid, uint8_t uid_len, uint16_t playli
     xSemaphoreGive(s_mutex);
 
     request_save(CONTENT_COLL_CARDS);
+    return ESP_OK;
+}
+
+esp_err_t content_unbind_card(const uint8_t *uid, uint8_t uid_len) {
+    if (!uid || uid_len == 0 || uid_len > CONTENT_MAX_UID_LEN) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    size_t removed = remove_card_entries_locked(uid, uid_len);
+    xSemaphoreGive(s_mutex);
+    if (removed > 0) request_save(CONTENT_COLL_CARDS);
+    return ESP_OK;   // idempotent: missing UID is not an error
+}
+
+esp_err_t content_rename_playlist(uint16_t id, const char *new_name) {
+    if (!new_name || !*new_name) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    playlist_t *p = find_playlist_locked(id);
+    esp_err_t err = p ? ESP_OK : ESP_ERR_NOT_FOUND;
+    if (p) {
+        strncpy(p->name, new_name, sizeof(p->name) - 1);
+        p->name[sizeof(p->name) - 1] = '\0';
+    }
+    xSemaphoreGive(s_mutex);
+    if (err == ESP_OK) request_save(CONTENT_COLL_PLAYLISTS);
+    return err;
+}
+
+esp_err_t content_delete_playlist(uint16_t id) {
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+
+    // Locate the playlist.
+    size_t idx = SIZE_MAX;
+    for (size_t i = 0; i < s_playlist_count; i++) {
+        if (s_playlists[i].id == id) { idx = i; break; }
+    }
+    if (idx == SIZE_MAX) {
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    // Free track-path strings + the array itself.
+    playlist_t *p = &s_playlists[idx];
+    for (size_t i = 0; i < p->track_count; i++) free(p->track_paths[i]);
+    free(p->track_paths);
+
+    // Shift tail down. Playlist count is small; memmove is fine.
+    memmove(&s_playlists[idx], &s_playlists[idx + 1],
+            (s_playlist_count - idx - 1) * sizeof(playlist_t));
+    s_playlist_count--;
+
+    // Cascade: remove any card bindings that pointed to the deleted
+    // playlist so cards.json doesn't carry dangling references.
+    bool cards_changed = false;
+    for (size_t i = 0; i < s_card_count; /* advance in body */) {
+        if (s_cards[i].playlist_id == id) {
+            memmove(&s_cards[i], &s_cards[i + 1],
+                    (s_card_count - i - 1) * sizeof(card_binding_t));
+            s_card_count--;
+            cards_changed = true;
+            // don't advance i — the slot now holds the next entry
+        } else {
+            i++;
+        }
+    }
+
+    // Also drop any persisted playback state for this playlist —
+    // no consumer has a use for it and keeping it litters state.json.
+    bool state_changed = false;
+    for (size_t i = 0; i < s_state_count; /* advance in body */) {
+        if (s_states[i].playlist_id == id) {
+            memmove(&s_states[i], &s_states[i + 1],
+                    (s_state_count - i - 1) * sizeof(playback_state_t));
+            s_state_count--;
+            state_changed = true;
+        } else {
+            i++;
+        }
+    }
+
+    xSemaphoreGive(s_mutex);
+
+    // Save every affected collection. Each call queues a save request
+    // that storage/ processes asynchronously.
+    request_save(CONTENT_COLL_PLAYLISTS);
+    if (cards_changed) request_save(CONTENT_COLL_CARDS);
+    if (state_changed) request_save(CONTENT_COLL_STATE);
+    return ESP_OK;
+}
+
+esp_err_t content_replace_playlist_tracks(uint16_t id,
+                                          const char * const *paths,
+                                          size_t count) {
+    if (count > 0 && !paths) return ESP_ERR_INVALID_ARG;
+
+    // Build the new heap array OUTSIDE the mutex so a long list of
+    // strdup()s doesn't block other readers (card lookups run
+    // constantly). We swap the pointer under the mutex and free the
+    // old strings with the mutex released for the same reason.
+    char **new_paths = NULL;
+    if (count > 0) {
+        new_paths = calloc(count, sizeof(char *));
+        if (!new_paths) return ESP_ERR_NO_MEM;
+        for (size_t i = 0; i < count; i++) {
+            new_paths[i] = strdup(paths[i]);
+            if (!new_paths[i]) {
+                // Back out allocations made so far.
+                for (size_t j = 0; j < i; j++) free(new_paths[j]);
+                free(new_paths);
+                return ESP_ERR_NO_MEM;
+            }
+        }
+    }
+
+    // Swap under the mutex.
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    playlist_t *p = find_playlist_locked(id);
+    if (!p) {
+        xSemaphoreGive(s_mutex);
+        if (new_paths) {
+            for (size_t i = 0; i < count; i++) free(new_paths[i]);
+            free(new_paths);
+        }
+        return ESP_ERR_NOT_FOUND;
+    }
+    char   **old_paths    = p->track_paths;
+    uint16_t old_count    = p->track_count;
+    p->track_paths    = new_paths;
+    p->track_count    = (uint16_t)count;
+    p->track_capacity = (uint16_t)count;  // shrink the arena; next add grows again
+    xSemaphoreGive(s_mutex);
+
+    // Free the old strings outside the mutex.
+    if (old_paths) {
+        for (uint16_t i = 0; i < old_count; i++) free(old_paths[i]);
+        free(old_paths);
+    }
+
+    request_save(CONTENT_COLL_PLAYLISTS);
     return ESP_OK;
 }
 

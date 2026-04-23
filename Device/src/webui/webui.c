@@ -295,6 +295,10 @@ static esp_err_t bring_up_server(void) {
     // when a new one arrives instead of refusing it.
     config.lru_purge_enable  = true;
     config.max_open_sockets  = 13;   // httpd hard-caps at LWIP_MAX_SOCKETS - 3
+    // Default is 8 handlers; we register the two static routes (/, /*)
+    // plus 10 API routes (7c-a read + 7c-b mutation). Bump with a bit
+    // of headroom for 7c-c track upload/delete.
+    config.max_uri_handlers  = 16;
 
     esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) return err;

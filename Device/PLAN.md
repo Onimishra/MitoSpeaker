@@ -249,13 +249,15 @@ Split into three sub-phases by write risk: 7c-a (read-only + exit), 7c-b (playli
   - cJSON for response building; heap usage flagged for revisit once real libraries (hundreds of tracks) land — stream via `httpd_resp_send_chunk` if we blow the heap.
 - ✅ Hardware verification (Apr 2026): all five endpoints serve correct JSON on phone browser; `/api/current-card` reflects insert/remove in real-time; `POST /api/exit` tears AP down cleanly.
 
-#### 7c-b — Playlist + card mutation ⬜
-- ⬜ `POST /api/playlists` — create.
-- ⬜ `PATCH /api/playlists/:id` — rename, set config (resume_mode, auto_advance).
-- ⬜ `DELETE /api/playlists/:id` — delete.
-- ⬜ `PATCH /api/playlists/:id/tracks` — reorder + add/remove.
-- ⬜ `POST /api/cards/:uid/playlist` — bind UID to playlist.
-- ⬜ `DELETE /api/cards/:uid` — unbind.
+#### 7c-b — Playlist + card mutation ✅
+- ✅ `POST /api/playlists` — create. Returns 201 + the full new playlist object (caller doesn't need a follow-up GET). Accepts optional `config` on create.
+- ✅ `PATCH /api/playlists/:id` — partial update. Body may contain `name`, `config`, or both. `resume_mode` accepts either string form (`"position"` etc.) or numeric (round-trip-friendly with our GET output).
+- ✅ `DELETE /api/playlists/:id` — cascades: removes every card binding to this playlist, drops any saved playback state. Queues saves on all affected collections.
+- ✅ `PATCH /api/playlists/:id/tracks` — atomic full replace of the track list. Same wildcard URI as the parent PATCH; handler dispatches on trailing `/tracks`.
+- ✅ `POST /api/cards/:uid/playlist` — bind/rebind. Refactored `content_bind_card` to "remove all matching UID entries, then append" so the one-card-one-playlist invariant is enforced structurally (not just assumed). Verifies target playlist exists before binding, else 404.
+- ✅ `DELETE /api/cards/:uid` — unbind. Idempotent (missing UID returns 204).
+- ✅ Supporting infra: request-body JSON reader with 4 KB cap, path-segment extractor for UID paths, colon-hex UID parser. `httpd_config_t.max_uri_handlers` bumped to 16 to fit all the new routes plus 7c-c headroom.
+- ✅ Hardware verification (Apr 2026): all six endpoints round-trip correctly; JSON on SD updates within ~100 ms of mutation; cascade delete removes card + state entries as expected.
 
 #### 7c-c — Track upload + delete ⬜
 - ⬜ `POST /api/tracks` — multipart upload, streamed chunk-by-chunk directly to SD to avoid RAM buffering.

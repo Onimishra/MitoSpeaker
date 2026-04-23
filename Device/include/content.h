@@ -143,7 +143,29 @@ esp_err_t content_create_playlist(const char *name, uint16_t *id_out);
 esp_err_t content_add_track_to_playlist(uint16_t playlist_id, const char *path);
 esp_err_t content_set_playlist_config(uint16_t playlist_id, playlist_config_t cfg);
 
+// Rename in place. Returns ESP_ERR_NOT_FOUND if the id is unknown.
+esp_err_t content_rename_playlist(uint16_t playlist_id, const char *new_name);
+
+// Delete the playlist. Also removes every card binding that pointed
+// to it (so cards.json never has dangling references). The deleted
+// playlist's id is not reused (s_next_playlist_id only grows).
+// Returns ESP_ERR_NOT_FOUND if the id is unknown.
+esp_err_t content_delete_playlist(uint16_t playlist_id);
+
+// Replace the playlist's track list with the given array of paths.
+// Atomic: on failure the old list is retained intact. Zero-length
+// array is allowed (results in an empty playlist). Returns
+// ESP_ERR_NOT_FOUND if the id is unknown, ESP_ERR_NO_MEM if the new
+// list couldn't be allocated.
+esp_err_t content_replace_playlist_tracks(uint16_t playlist_id,
+                                          const char * const *paths,
+                                          size_t count);
+
 esp_err_t content_bind_card(const uint8_t *uid, uint8_t uid_len, uint16_t playlist_id);
+
+// Remove a card binding. No-op (returns ESP_OK) if the UID isn't
+// currently bound — the POST-with-no-body idempotent-DELETE semantic.
+esp_err_t content_unbind_card(const uint8_t *uid, uint8_t uid_len);
 
 esp_err_t content_set_playback_state(uint16_t playlist_id,
                                      uint16_t track_index,
