@@ -167,7 +167,20 @@ static void load_playlists(void) {
         if (cJSON_IsObject(cfg)) {
             cJSON *rm = cJSON_GetObjectItem(cfg, "resume_mode");
             cJSON *aa = cJSON_GetObjectItem(cfg, "auto_advance");
-            p->config.resume_mode  = cJSON_IsTrue(rm);
+
+            // resume_mode is a number now; accept legacy booleans too so
+            // JSON files written by older firmware keep parsing. true → POSITION
+            // (the most aggressive resume, which is what true used to mean),
+            // false → PLAYLIST_START.
+            if (cJSON_IsNumber(rm)) {
+                int v = rm->valueint;
+                if (v < 0 || v > RESUME_MODE_POSITION) v = RESUME_MODE_POSITION;
+                p->config.resume_mode = (resume_mode_t)v;
+            } else if (cJSON_IsBool(rm)) {
+                p->config.resume_mode = cJSON_IsTrue(rm)
+                    ? RESUME_MODE_POSITION
+                    : RESUME_MODE_PLAYLIST_START;
+            }
             p->config.auto_advance = cJSON_IsTrue(aa);
         }
 
@@ -299,8 +312,8 @@ static esp_err_t save_playlists_locked(void) {
         }
 
         cJSON *cfg = cJSON_AddObjectToObject(item, "config");
-        cJSON_AddBoolToObject(cfg, "resume_mode",  p->config.resume_mode);
-        cJSON_AddBoolToObject(cfg, "auto_advance", p->config.auto_advance);
+        cJSON_AddNumberToObject(cfg, "resume_mode",  (int)p->config.resume_mode);
+        cJSON_AddBoolToObject  (cfg, "auto_advance", p->config.auto_advance);
 
         cJSON_AddItemToArray(arr, item);
     }
@@ -538,8 +551,8 @@ esp_err_t content_create_playlist(const char *name, uint16_t *id_out) {
     memset(p, 0, sizeof(*p));
     p->id = s_next_playlist_id++;
     strncpy(p->name, name, sizeof(p->name) - 1);
-    p->config.resume_mode  = true;   // sensible default: resume
-    p->config.auto_advance = true;   // sensible default: continuous
+    p->config.resume_mode  = RESUME_MODE_POSITION;  // "pick up where you left off"
+    p->config.auto_advance = true;                  // continuous by default
     uint16_t new_id = p->id;
     xSemaphoreGive(s_mutex);
 

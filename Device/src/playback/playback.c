@@ -186,10 +186,11 @@ static void load_volume_from_nvs(void) {
 
 // --------------------------- play helpers ---------------------------
 
-// Kick off audio playback for a specific track within the current playlist.
-// Always starts from the beginning of the track (Phase 4 doesn't support
-// mid-track seek; see deferred item in PLAN.md).
-static bool play_track(uint16_t index) {
+// Kick off audio playback for a specific track within the current playlist,
+// optionally starting mid-track. start_ms=0 means "from the beginning".
+// The audio actor will approximate-seek if start_ms > 0 (CBR assumption;
+// imprecise for VBR MP3 but good enough for bedtime-story resume).
+static bool play_track(uint16_t index, uint32_t start_ms) {
     char path[CONTENT_MAX_PATH_LEN];
     esp_err_t err = content_get_playlist_track(s_playlist_id, index, path, sizeof(path));
     if (err != ESP_OK) {
@@ -198,18 +199,24 @@ static bool play_track(uint16_t index) {
     }
 
     s_track_index = index;
-    s_position_ms = 0;
+    s_position_ms = start_ms;
 
     msg_t m = { .kind = MSG_AUDIO_PLAY };
     strncpy(m.payload.audio_play.path, path, sizeof(m.payload.audio_play.path) - 1);
     m.payload.audio_play.path[sizeof(m.payload.audio_play.path) - 1] = '\0';
-    m.payload.audio_play.start_ms = 0;
+    m.payload.audio_play.start_ms = start_ms;
     bus_publish(&m);
 
-    ESP_LOGI(TAG, "play %u/%u: %s", index + 1, s_track_count, path);
+    if (start_ms == 0) {
+        ESP_LOGI(TAG, "play %u/%u: %s", index + 1, s_track_count, path);
+    } else {
+        ESP_LOGI(TAG, "play %u/%u @ %u.%03u s: %s",
+                 index + 1, s_track_count,
+                 (unsigned)(start_ms / 1000), (unsigned)(start_ms % 1000), path);
+    }
 
     // Persistence trigger: play event.
-    content_set_playback_state(s_playlist_id, index, 0);
+    content_set_playback_state(s_playlist_id, index, start_ms);
 
     set_state(PB_PLAYING);
     return true;
@@ -285,24 +292,28 @@ static void on_card_inserted(const msg_t *m) {
 
     s_playlist_id = pid;
 
-    // Decide starting track based on resume_mode.
+    // Decide starting track + position based on resume_mode.
     uint16_t start_track = 0;
-    if (s_config.resume_mode) {
+    uint32_t start_ms    = 0;
+    if (s_config.resume_mode != RESUME_MODE_PLAYLIST_START) {
         playback_state_t st;
         if (content_get_playback_state(pid, &st) == ESP_OK &&
             st.track_index < s_track_count) {
             start_track = st.track_index;
+            if (s_config.resume_mode == RESUME_MODE_POSITION) {
+                start_ms = st.position_ms;
+            }
         }
     }
 
     char name[CONTENT_MAX_NAME_LEN] = {0};
     content_get_playlist_info(pid, name, sizeof(name), NULL, NULL);
-    ESP_LOGI(TAG, "card %s -> playlist %u (%s), starting at %u/%u",
-             uid_str, pid, name, start_track + 1, s_track_count);
+    ESP_LOGI(TAG, "card %s -> playlist %u (%s), starting at %u/%u @ %u ms",
+             uid_str, pid, name, start_track + 1, s_track_count, (unsigned)start_ms);
 
     // Make sure the audio actor has our current volume before we play.
     publish_volume();
-    play_track(start_track);
+    play_track(start_track, start_ms);
 }
 
 static void on_card_removed(void) {
@@ -317,39 +328,57 @@ static void on_card_removed(void) {
 // --------------------------- button handling ---------------------------
 
 static void on_next_pressed(void) {
-    if (s_state == PB_IDLE || s_state == PB_END_OF_PLAYLIST) return;
+    if (s_state == PB_IDLE) return;
+    if (s_state == PB_END_OF_PLAYLIST) {
+        // Cursor was wrapped to 0 on playlist end; treat NEXT as "play the
+        // next track" which, since we're at the "start after wrap", is track 0.
+        play_track(0, 0);
+        return;
+    }
     uint16_t next = s_track_index + 1;
     if (next >= s_track_count) {
         ESP_LOGI(TAG, "already at last track");
         return;
     }
-    play_track(next);
+    play_track(next, 0);
 }
 
 static void on_prev_pressed(void) {
-    if (s_state == PB_IDLE || s_state == PB_END_OF_PLAYLIST) return;
+    if (s_state == PB_IDLE) return;
+
+    if (s_state == PB_END_OF_PLAYLIST) {
+        // Cursor is wrapped to 0. PREV could either restart track 0 or go
+        // to the last track. "Go back to the end" is more intuitive at EOP.
+        uint16_t last = (s_track_count > 0) ? s_track_count - 1 : 0;
+        play_track(last, 0);
+        return;
+    }
 
     if (s_state == PB_TRACK_BOUNDARY) {
         // User wants to hear what just finished. s_track_index currently
         // points to the *pending* track; step back one to replay the one
         // that just ended.
         uint16_t target = (s_track_index > 0) ? s_track_index - 1 : 0;
-        play_track(target);
+        play_track(target, 0);
         return;
     }
 
     // PLAYING or PAUSED: <5s → prev track (clamped to first), ≥5s → restart.
     if (s_position_ms < PREV_THRESHOLD_MS && s_track_index > 0) {
-        play_track(s_track_index - 1);
+        play_track(s_track_index - 1, 0);
     } else {
-        play_track(s_track_index);
+        play_track(s_track_index, 0);
     }
 }
 
 static void on_play_pause_pressed(void) {
     switch (s_state) {
         case PB_IDLE:
+            break;
         case PB_END_OF_PLAYLIST:
+            // Cursor was wrapped to 0 on playlist end; play button kicks
+            // the playlist off from the beginning again.
+            play_track(0, 0);
             break;
         case PB_PLAYING: {
             msg_t m = { .kind = MSG_AUDIO_PAUSE };
@@ -367,7 +396,7 @@ static void on_play_pause_pressed(void) {
         }
         case PB_TRACK_BOUNDARY:
             // Start the pending track.
-            play_track(s_track_index);
+            play_track(s_track_index, 0);
             break;
     }
 }
@@ -383,18 +412,25 @@ static void on_position_tick(const msg_t *m) {
 static void on_track_ended(void) {
     if (s_state != PB_PLAYING) return;
 
-    // Persistence trigger: track change at natural end.
-    content_set_playback_state(s_playlist_id, s_track_index, 0);
-
     bool has_next = (s_track_index + 1 < s_track_count);
+
     if (!has_next) {
-        ESP_LOGI(TAG, "end of playlist");
+        // Wrap cursor to the start of the playlist so the NEXT interaction
+        // (card re-insert, play button, etc.) kicks off fresh from track 0
+        // instead of getting stuck at the last-played track.
+        s_track_index = 0;
+        s_position_ms = 0;
+        content_set_playback_state(s_playlist_id, 0, 0);
+        ESP_LOGI(TAG, "end of playlist; cursor wrapped to track 1");
         set_state(PB_END_OF_PLAYLIST);
         return;
     }
 
+    // Persistence trigger: track change at natural end.
+    content_set_playback_state(s_playlist_id, s_track_index, 0);
+
     if (s_config.auto_advance) {
-        play_track(s_track_index + 1);
+        play_track(s_track_index + 1, 0);
     } else {
         // Advance cursor but wait for user. Save state pointing at the
         // track we're about to play.

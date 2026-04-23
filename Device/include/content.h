@@ -25,9 +25,20 @@
 
 // --- value types ---
 
+// How the device picks a starting point when a card is inserted that has
+// existing saved state. Encoded as int in JSON for forward compatibility
+// (legacy boolean values still parse: false → PLAYLIST_START, true →
+// POSITION, preserving the "most aggressive resume" semantics true had
+// before the tri-state was introduced).
+typedef enum {
+    RESUME_MODE_PLAYLIST_START = 0,  // track 0, position 0 every time
+    RESUME_MODE_TRACK_START    = 1,  // saved track, always from its start
+    RESUME_MODE_POSITION       = 2,  // saved track + saved position (full resume)
+} resume_mode_t;
+
 typedef struct {
-    bool resume_mode;    // false = start at beginning, true = resume last position
-    bool auto_advance;   // false = pause between tracks (bedtime mode), true = continuous
+    resume_mode_t resume_mode;   // see enum
+    bool          auto_advance;  // false = pause between tracks (bedtime mode), true = continuous
 } playlist_config_t;
 
 typedef struct {

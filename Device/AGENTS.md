@@ -86,11 +86,13 @@ Anything that's meaningless without this exact unit lives in NVS on internal fla
 
 - **Card inserted, known UID** → starts associated playlist, honoring per-playlist config.
 - **Card inserted, unknown UID** → no playback; during web-management mode, the web UI displays the current UID so the owner can associate it.
-- **Card removed** → pause, save state.
-- **Resume mode = beginning** → ignore saved position on start.
-- **Resume mode = resume** → start from saved position.
+- **Card removed** → stop audio, save state.
+- **Resume mode = `playlist_start`** → always start at track 0, position 0 (ignore saved state).
+- **Resume mode = `track_start`** → start at the saved track, but always from its beginning.
+- **Resume mode = `position`** → start at the saved track at the saved position (approximate-seek via CBR assumption for MP3; accurate for CBR, a few seconds off for VBR).
 - **Auto-advance = on** → next track plays automatically at end.
 - **Auto-advance = off** (bedtime-story mode) → pause at end of each track, await manual press to continue.
+- **End of playlist** → cursor wraps to track 0 so the next interaction (card re-insert, play button, next button) starts the playlist fresh.
 
 ## Physical Controls
 

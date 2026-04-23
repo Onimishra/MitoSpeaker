@@ -231,7 +231,51 @@ static void close_file(void) {
     s_last_tick_pos_ms = 0;
 }
 
-static void handle_play(const char *path) {
+// Approximate-seek to target_ms. Reads a chunk, decodes the first MP3
+// frame to find its bitrate, and fseeks to byte_offset ≈ target_ms *
+// bitrate / 8000. Exact for CBR, imprecise for VBR (a few seconds off
+// over long tracks). The decode loop handles the inevitable resync at the
+// landing point since MP3 frames are self-synchronizing.
+//
+// Side effects (on success): s_samples_played is set to reflect the seek
+// target, s_current_rate / s_current_chans mirror the probed frame. On
+// failure we log and fall back to playing from the file start.
+static bool seek_to_position_ms(uint32_t target_ms) {
+    if (target_ms == 0) return true;
+
+    uint8_t probe[1024];
+    size_t n = fread(probe, 1, sizeof(probe), s_file);
+    if (n == 0) return false;
+
+    int offset = MP3FindSyncWord(probe, n);
+    if (offset < 0) return false;
+
+    unsigned char *rp = probe + offset;
+    int bytes_left = (int)n - offset;
+    static int16_t probe_pcm[AUDIO_PCM_SAMPLES];
+    int err = MP3Decode(s_mp3, &rp, &bytes_left, probe_pcm, 0);
+    if (err != ERR_MP3_NONE) return false;
+
+    MP3FrameInfo fi;
+    MP3GetLastFrameInfo(s_mp3, &fi);
+    if (fi.bitrate <= 0 || fi.samprate <= 0) return false;
+
+    uint32_t byte_offset =
+        (uint32_t)(((uint64_t)target_ms * (uint64_t)fi.bitrate) / 8000ULL);
+    if (fseek(s_file, (long)byte_offset, SEEK_SET) != 0) return false;
+
+    // Buffered bytes from the probe read are past the seek point now;
+    // the next real decode call should refill from the new file position.
+    s_bytes_in         = 0;
+    s_samples_played   = (uint32_t)(((uint64_t)target_ms *
+                                     (uint64_t)fi.samprate) / 1000ULL);
+    s_last_tick_pos_ms = target_ms;
+    s_current_rate     = (uint32_t)fi.samprate;
+    s_current_chans    = (uint8_t)fi.nChans;
+    return true;
+}
+
+static void handle_play(const char *path, uint32_t start_ms) {
     close_file();
     s_file = fopen(path, "rb");
     if (!s_file) {
@@ -241,7 +285,20 @@ static void handle_play(const char *path) {
     }
     strncpy(s_current_path, path, sizeof(s_current_path) - 1);
     s_current_path[sizeof(s_current_path) - 1] = '\0';
-    ESP_LOGI(TAG, "play %s", path);
+
+    if (start_ms > 0) {
+        if (!seek_to_position_ms(start_ms)) {
+            ESP_LOGW(TAG, "seek to %u ms failed, playing from start", (unsigned)start_ms);
+            fseek(s_file, 0, SEEK_SET);
+            s_bytes_in         = 0;
+            s_samples_played   = 0;
+            s_last_tick_pos_ms = 0;
+        } else {
+            ESP_LOGI(TAG, "play %s @ %u ms", path, (unsigned)start_ms);
+        }
+    } else {
+        ESP_LOGI(TAG, "play %s", path);
+    }
     set_state(AUDIO_PLAYING);
 }
 
@@ -356,7 +413,8 @@ static void set_volume_percent(int pct) {
 static void handle_msg(const msg_t *m) {
     switch (m->kind) {
         case MSG_AUDIO_PLAY:
-            handle_play(m->payload.audio_play.path);
+            handle_play(m->payload.audio_play.path,
+                        m->payload.audio_play.start_ms);
             break;
         case MSG_AUDIO_PAUSE:
             if (s_state == AUDIO_PLAYING) set_state(AUDIO_PAUSED);

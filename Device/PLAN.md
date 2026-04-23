@@ -121,9 +121,11 @@ The product starts working here. Insert card → music plays.
 
 **Exit criterion:** with cards and music on the SD, tapping a card plays its playlist; buttons work per spec; reboot with resume_mode returns to the previous position (track-index level; mid-track seek deferred).
 
-**Deferred beyond MVP:**
-- Mid-track seek on resume (requires either CBR bitrate-based byte offset or parsing MP3 frames). Track-index-level resume is good enough for bedtime-story use.
-- Phase 3's audio-path crackle ("specs of dust on vinyl") — still open, still deferred.
+**Phase 4 polish landed after initial MVP verification (Apr 2026):**
+- `resume_mode` promoted from `bool` to tri-state `resume_mode_t`: `PLAYLIST_START` / `TRACK_START` / `POSITION`. JSON still accepts legacy booleans on load (true → POSITION, false → PLAYLIST_START). Default for new playlists: `POSITION`.
+- `audio/` now implements CBR-approximation seek: probe first frame for bitrate, `fseek` to byte offset proportional to target_ms. Accurate for CBR, imprecise for VBR — acceptable for resume UX.
+- End-of-playlist wraps cursor to track 0 (state saved as such), so card re-insert or play-press after playlist end kicks off fresh from the beginning.
+- Phase 3's audio-path crackle confirmed as shared-power-rail coupling (Apr 2026 phone-charger A/B): disappears with a dedicated supply, which the DFR1026 provides on final hardware. Not a code issue; memory updated.
 
 ---
 
