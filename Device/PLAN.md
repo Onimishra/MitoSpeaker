@@ -81,22 +81,24 @@ Turn raw storage access into a playback-shaped API inside `storage/`.
 
 ---
 
-## Phase 3 — Audio path ⬜
+## Phase 3 — Audio path ✅ (one minor crackle open, deferred)
 
-Rebuild the speaker bring-up pipeline, reading from SD instead of HTTP. Re-use the proven two-task + StreamBuffer pattern. Expose an actor-style control surface over messages.
+Port the speaker bring-up pipeline to read from SD instead of HTTP. Actor-style control surface over messages.
 
-- ⬜ Add `chmorgan/esp-libhelix-mp3` dependency (permanent this time, not per-variant).
-- ⬜ Internal task A: pull MP3 bytes from an SD file into the StreamBuffer.
-- ⬜ Internal task B: decode + write PCM to I2S (carry over pin config, volume scaling, I2S reconfig on rate change from the bring-up findings).
-- ⬜ Control-surface messages: `MSG_AUDIO_PLAY {path, start_ms}`, `MSG_AUDIO_PAUSE`, `MSG_AUDIO_RESUME`, `MSG_AUDIO_STOP`, `MSG_AUDIO_SET_VOLUME`.
-- ⬜ Emit: `MSG_AUDIO_TRACK_ENDED`, `MSG_AUDIO_POSITION_TICK` (~1 Hz, for state persistence).
-- ⬜ Software volume driven by encoder rotation events.
+- ✅ Added `chmorgan/esp-libhelix-mp3 ^1.0.3` as a permanent dependency.
+- ✅ **Single-task pipeline** (not two-task + StreamBuffer). SD sequential reads are fast and predictable enough that the jitter buffer we needed for Wi-Fi was overkill here; simpler code. Can split later if we ever see underruns.
+- ✅ I2S pin config, DMA sizing, clock reconfig on rate change all carried over from bring-up.
+- ✅ Control-surface messages: `MSG_AUDIO_PLAY`, `PAUSE`, `RESUME`, `STOP`, `SET_VOLUME`. `start_ms` ignored for now — real seek comes with persistence resume in Phase 4.
+- ✅ Emits `MSG_AUDIO_TRACK_ENDED` on natural EOF, `MSG_AUDIO_POSITION_TICK` ~1 Hz.
+- ✅ Software volume scaling + in-place mono→stereo expansion (backward-iteration, same buffer).
+- ✅ I2S channel disabled on `PAUSED`/`IDLE` so the DMA doesn't loop its last buffer and the MAX98357A auto-silences.
+- ✅ Temporary Phase 3 dev hooks: `MSG_ENC_SHORT_PRESS` toggles play/pause (auto-plays first indexed track on first press), `MSG_ENC_ROTATED` changes volume ±5 %. Removed when `playback/` takes over in Phase 4.
 
-**Exit criterion:** UART command `play /music/test.mp3` actually plays; volume from encoder works; `TRACK_ENDED` fires on natural end.
+**Exit criterion:** tap encoder → music plays from SD; rotate encoder → volume changes; tap again → pauses cleanly; track finishes naturally → `MSG_AUDIO_TRACK_ENDED` fires.
 
-**Hardware needed:** MAX98357A wired per the bring-up notes. Decoupling caps installed (the open item from the audio bring-up).
+**Verified on hardware**: ✅ plays, pauses, resumes, ends. 
 
-**Open item from bring-up:** the bass-crackle-at-volume issue is still unresolved. Test with the caps installed as part of this phase; if crackle persists, revisit the `memory/project_speaker_bringup.md` remaining suspects list.
+**Open audio-quality item deferred to a later pass:** low-level continuous crackle ("specs of dust on vinyl") during any non-zero-volume playback, uncorrelated with music content. Leading suspect is float→int16 truncation in the volume loop; see `memory/project_speaker_bringup.md` for the full triage log and the A/B test that'd confirm. Doesn't block MVP.
 
 ---
 
@@ -233,3 +235,4 @@ These don't block any phase but should be resolved by the end of the correspondi
 - *(Apr 2026)* — Phase 1c: rfid actor live on SPI3 using `abobija/rc522`. Two MIFARE cards verified standalone. `esp_event_loop_create_default()` now part of platform init so future event-based libraries (Wi-Fi, HTTP server) can share it. Phase 1 fully complete pending one concurrent-integration test once user has a breadboard with shared 3V3 rails.
 - *(Apr 2026)* — Phase 2a: content model landed and verified on hardware. Storage split into actor plumbing + content data model sharing one mutex. Four JSON collections load at boot, save via `MSG_STATE_SAVE_REQUEST`. Boot self-test verifies round-trip across reboots via a sentinel `SelfTest` playlist. Caught and fixed a boot-order bug: subscription has to happen before mutators publish, otherwise their save requests fire into the void. Also added a 3 s `vTaskDelay` at the top of `app_main` for dev ergonomics (USB-CDC reconnect window); remove before shipping.
 - *(Apr 2026)* — Phase 2b: file indexer. Recursive `.mp3` scan of `/sdcard/music/`, depth-capped, case-insensitive extension match. Reconciles with in-RAM `tracks.json`, preserves any cached metadata on surviving entries, saves only if something changed. Synchronous on boot; exit path usable for the web UI / USB-MSC re-index triggers later.
+- *(Apr 2026)* — Phase 3: audio pipeline live. Single-task fread → Helix MP3 → I2S writes cleanly at typical MP3 bitrates; pause/resume/stop/volume all clean. DMA-loop-on-pause gotcha resolved by disabling I2S channel on non-PLAYING states (MAX98357A auto-silences after ~17 ms without LRC). One unresolved low-level crackle logged to the speaker-bringup memory for a later audio-quality pass; doesn't block MVP.

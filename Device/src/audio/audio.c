@@ -1,0 +1,410 @@
+// audio.c — owns I2S + MP3 decoder; streams tracks from SD through Helix
+// to the MAX98357A.
+//
+// Architecture choice: single-task pipeline (not the two-task +
+// StreamBuffer shape we used for Wi-Fi streaming during the speaker
+// bring-up). SD sequential reads are predictable (tens of MB/s) and
+// don't have the jitter HTTP did, so one task interleaving fread +
+// decode + I2S write keeps up comfortably at MP3 bitrates. If we ever
+// observe underruns we can split into two tasks the same way the
+// bring-up memory describes.
+//
+// State model:
+//   IDLE     → no file open, I2S goes quiet (DMA drains)
+//   PLAYING  → fread → Helix → I2S; position ticks go out on the bus
+//   PAUSED   → I2S stops being fed; file stays open, decoder state is
+//              preserved so RESUME is seamless
+//
+// The actor's queue is non-blocking-checked when PLAYING (we want to
+// decode continuously) and blocking when IDLE/PAUSED (nothing to do
+// except wait for the next command).
+
+#include "audio.h"
+
+#include "bus.h"
+#include "content.h"
+#include "messages.h"
+#include "pins.h"
+
+#include "driver/i2s_std.h"
+#include "esp_check.h"
+#include "esp_err.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+
+#include "mp3dec.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// --------------------------- configuration ---------------------------
+
+#define AUDIO_QUEUE_DEPTH           16
+#define AUDIO_TASK_STACK          8192
+#define AUDIO_TASK_PRIO              6
+#define AUDIO_TASK_CORE              1
+
+#define AUDIO_INBUF_BYTES         8192
+#define AUDIO_REFILL_BELOW        2048
+// Helix max output per frame: 1152 samples/channel × 2 channels.
+#define AUDIO_PCM_SAMPLES         (1152 * 2)
+
+#define POSITION_TICK_MS          1000
+
+// Software volume default (0.0 … 1.0). MAX98357A with GAIN floating runs
+// at 9 dB internal gain; 0.5 keeps peaks under the clipping ceiling with
+// the 470 µF + 100 nF decoupling we validated during bring-up.
+#define AUDIO_DEFAULT_VOLUME      0.5f
+#define VOLUME_STEP_PERCENT       5
+
+static const char *TAG = "audio";
+
+// --------------------------- state ---------------------------
+
+typedef enum {
+    AUDIO_IDLE,
+    AUDIO_PLAYING,
+    AUDIO_PAUSED,
+} audio_state_t;
+
+static QueueHandle_t     s_queue;
+static i2s_chan_handle_t s_i2s;
+static HMP3Decoder       s_mp3;
+static audio_state_t     s_state = AUDIO_IDLE;
+static bool              s_i2s_enabled = false;  // mirrors hardware state
+
+static FILE     *s_file;
+static char      s_current_path[CONTENT_MAX_PATH_LEN];
+static uint32_t  s_current_rate  = 44100;
+static uint8_t   s_current_chans = 2;
+
+// Decoder I/O buffers. Static (BSS) to avoid large stack frames; the
+// whole audio path is single-task so no aliasing concern.
+static uint8_t   s_inbuf[AUDIO_INBUF_BYTES];
+static int       s_bytes_in = 0;
+// Stereo sample count × 16-bit. Sized for the worst case (stereo frame)
+// and also used for in-place mono→stereo expansion on mono-source files.
+static int16_t   s_pcm[AUDIO_PCM_SAMPLES];
+
+// Position tracking, measured in samples-per-channel into the current file.
+static uint32_t  s_samples_played    = 0;
+static uint32_t  s_last_tick_pos_ms  = 0;
+
+static float     s_volume = AUDIO_DEFAULT_VOLUME;
+static int       s_volume_percent = (int)(AUDIO_DEFAULT_VOLUME * 100);
+
+static const char *state_name(audio_state_t s) {
+    switch (s) {
+        case AUDIO_IDLE:    return "IDLE";
+        case AUDIO_PLAYING: return "PLAYING";
+        case AUDIO_PAUSED:  return "PAUSED";
+        default:            return "?";
+    }
+}
+
+// Toggle the I2S peripheral to match the desired state. When disabled, the
+// LRC clock stops and the MAX98357A auto-shuts down after ~17 ms so the
+// DMA doesn't loop its last-filled buffer. Safe to call redundantly —
+// tracks state internally.
+static void i2s_set_enabled(bool enable) {
+    if (s_i2s_enabled == enable) return;
+    if (enable) {
+        ESP_ERROR_CHECK(i2s_channel_enable(s_i2s));
+    } else {
+        ESP_ERROR_CHECK(i2s_channel_disable(s_i2s));
+    }
+    s_i2s_enabled = enable;
+}
+
+static void set_state(audio_state_t next) {
+    if (next == s_state) return;
+    ESP_LOGI(TAG, "state %s -> %s", state_name(s_state), state_name(next));
+    s_state = next;
+    // Drive I2S to match. Only PLAYING wants the peripheral enabled;
+    // PAUSED and IDLE both want it quiet.
+    i2s_set_enabled(next == AUDIO_PLAYING);
+}
+
+// --------------------------- I2S ---------------------------
+
+static esp_err_t i2s_init(void) {
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num  = 8;
+    chan_cfg.dma_frame_num = 512;  // ~90 ms of PCM at 44.1 kHz stereo
+    ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_i2s, NULL), TAG, "new_channel");
+
+    i2s_std_config_t std_cfg = {
+        .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(s_current_rate),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(
+            I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .gpio_cfg = {
+            .mclk         = I2S_GPIO_UNUSED,
+            .bclk         = PIN_I2S_BCLK,
+            .ws           = PIN_I2S_LRC,
+            .dout         = PIN_I2S_DIN,
+            .din          = I2S_GPIO_UNUSED,
+            .invert_flags = {0},
+        },
+    };
+    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_i2s, &std_cfg), TAG, "init_std");
+    // Leave the channel disabled until the first play. At idle we want no
+    // LRC clock on the amp so it auto-powers-down instead of idling on noise.
+    s_i2s_enabled = false;
+    return ESP_OK;
+}
+
+// Reconfigure I2S clock if the current frame reports a different sample
+// rate from what the peripheral is running at. MAX98357A output stays at
+// 16-bit stereo regardless of source (mono frames are expanded before write).
+static void i2s_reconfigure_for(uint32_t rate, uint8_t chans) {
+    if (rate == s_current_rate && chans == s_current_chans) return;
+    ESP_LOGI(TAG, "I2S reconfig: %u Hz %u ch", (unsigned)rate, chans);
+    bool was_enabled = s_i2s_enabled;
+    i2s_set_enabled(false);
+    i2s_std_clk_config_t ck = I2S_STD_CLK_DEFAULT_CONFIG(rate);
+    ESP_ERROR_CHECK(i2s_channel_reconfig_std_clock(s_i2s, &ck));
+    if (was_enabled) i2s_set_enabled(true);
+    s_current_rate  = rate;
+    s_current_chans = chans;
+}
+
+// --------------------------- play / stop helpers ---------------------------
+
+static void close_file(void) {
+    if (s_file) {
+        fclose(s_file);
+        s_file = NULL;
+    }
+    s_bytes_in         = 0;
+    s_samples_played   = 0;
+    s_last_tick_pos_ms = 0;
+}
+
+static void handle_play(const char *path) {
+    close_file();
+    s_file = fopen(path, "rb");
+    if (!s_file) {
+        ESP_LOGE(TAG, "fopen %s failed: errno=%d", path, errno);
+        set_state(AUDIO_IDLE);
+        return;
+    }
+    strncpy(s_current_path, path, sizeof(s_current_path) - 1);
+    s_current_path[sizeof(s_current_path) - 1] = '\0';
+    ESP_LOGI(TAG, "play %s", path);
+    set_state(AUDIO_PLAYING);
+}
+
+static void handle_stop(void) {
+    close_file();
+    set_state(AUDIO_IDLE);
+}
+
+static void emit_track_ended(void) {
+    ESP_LOGI(TAG, "track ended: %s", s_current_path);
+    msg_t m = { .kind = MSG_AUDIO_TRACK_ENDED };
+    bus_publish(&m);
+}
+
+static void emit_position_tick_if_due(void) {
+    uint32_t pos_ms = (uint32_t)(((uint64_t)s_samples_played * 1000) / s_current_rate);
+    if (pos_ms - s_last_tick_pos_ms >= POSITION_TICK_MS) {
+        s_last_tick_pos_ms = pos_ms;
+        msg_t m = { .kind = MSG_AUDIO_POSITION_TICK };
+        m.payload.position.position_ms = pos_ms;
+        bus_publish(&m);
+    }
+}
+
+// --------------------------- decode one MP3 frame ---------------------------
+
+// Returns true to keep going (either produced a frame, or needs more input),
+// false only on true end-of-stream (EOF + empty buffer + no sync available).
+static bool decode_one_frame(void) {
+    // Refill input buffer when it's getting low. On EOF we let whatever is
+    // already in the buffer decode out, then return false next time around.
+    if (s_bytes_in < AUDIO_REFILL_BELOW && s_file) {
+        size_t want = AUDIO_INBUF_BYTES - s_bytes_in;
+        size_t n = fread(s_inbuf + s_bytes_in, 1, want, s_file);
+        s_bytes_in += (int)n;
+        if (n == 0 && feof(s_file) && s_bytes_in == 0) {
+            return false;  // fully drained
+        }
+    }
+    if (s_bytes_in == 0) return false;
+
+    int offset = MP3FindSyncWord(s_inbuf, s_bytes_in);
+    if (offset < 0) { s_bytes_in = 0; return true; }
+    if (offset > 0) {
+        memmove(s_inbuf, s_inbuf + offset, s_bytes_in - offset);
+        s_bytes_in -= offset;
+    }
+
+    unsigned char *rp = s_inbuf;
+    int bytes_left = s_bytes_in;
+    int derr = MP3Decode(s_mp3, &rp, &bytes_left, s_pcm, 0);
+    if (derr == ERR_MP3_INDATA_UNDERFLOW) {
+        // Incomplete frame — keep buffer intact, come back after refill.
+        return true;
+    }
+    if (derr != ERR_MP3_NONE) {
+        ESP_LOGW(TAG, "MP3Decode err %d, resyncing", derr);
+        memmove(s_inbuf, s_inbuf + 1, s_bytes_in - 1);
+        s_bytes_in--;
+        return true;
+    }
+
+    int consumed = s_bytes_in - bytes_left;
+    memmove(s_inbuf, s_inbuf + consumed, bytes_left);
+    s_bytes_in = bytes_left;
+
+    MP3FrameInfo fi;
+    MP3GetLastFrameInfo(s_mp3, &fi);
+    i2s_reconfigure_for((uint32_t)fi.samprate, (uint8_t)fi.nChans);
+
+    int samples = fi.outputSamps;  // total samples in s_pcm (interleaved if stereo)
+
+    // Apply software volume to everything the decoder produced.
+    for (int i = 0; i < samples; i++) {
+        s_pcm[i] = (int16_t)(s_pcm[i] * s_volume);
+    }
+
+    size_t written = 0;
+    if (fi.nChans == 1) {
+        // Expand mono → stereo in place, working back-to-front so the source
+        // samples aren't overwritten before they're read. Doubles the
+        // element count; s_pcm is sized for the stereo case so it fits.
+        for (int i = samples - 1; i >= 0; i--) {
+            s_pcm[i * 2]     = s_pcm[i];
+            s_pcm[i * 2 + 1] = s_pcm[i];
+        }
+        ESP_ERROR_CHECK(i2s_channel_write(
+            s_i2s, s_pcm, samples * 2 * sizeof(int16_t),
+            &written, portMAX_DELAY));
+        s_samples_played += samples;              // mono: samples == per-channel count
+    } else {
+        ESP_ERROR_CHECK(i2s_channel_write(
+            s_i2s, s_pcm, samples * sizeof(int16_t),
+            &written, portMAX_DELAY));
+        s_samples_played += samples / fi.nChans;  // stereo: halve for per-channel count
+    }
+
+    emit_position_tick_if_due();
+    return true;
+}
+
+// --------------------------- Phase 3 dev helper ---------------------------
+
+// Kicks off playback of the first indexed track. Used only by the
+// temporary ENC_SHORT_PRESS handler below so we can smoke-test audio
+// without a playback actor. Drop when Phase 4 lands.
+static void dev_play_first_indexed_track(void) {
+    track_info_t t;
+    if (content_get_track(0, &t) != ESP_OK) {
+        ESP_LOGW(TAG, "no tracks indexed — drop .mp3 files in /sdcard/music/");
+        return;
+    }
+    handle_play(t.path);
+}
+
+// --------------------------- message dispatch ---------------------------
+
+static void set_volume_percent(int pct) {
+    if (pct < 0)   pct = 0;
+    if (pct > 100) pct = 100;
+    s_volume_percent = pct;
+    s_volume = pct / 100.0f;
+    ESP_LOGI(TAG, "volume %d%%", pct);
+}
+
+static void handle_msg(const msg_t *m) {
+    switch (m->kind) {
+        case MSG_AUDIO_PLAY:
+            handle_play(m->payload.audio_play.path);
+            break;
+        case MSG_AUDIO_PAUSE:
+            if (s_state == AUDIO_PLAYING) set_state(AUDIO_PAUSED);
+            break;
+        case MSG_AUDIO_RESUME:
+            if (s_state == AUDIO_PAUSED) set_state(AUDIO_PLAYING);
+            break;
+        case MSG_AUDIO_STOP:
+            handle_stop();
+            break;
+        case MSG_AUDIO_SET_VOLUME:
+            set_volume_percent((int)m->payload.volume.level);
+            break;
+
+        // ---- Phase 3 dev hooks; drop when playback/ takes over in Phase 4 ----
+        case MSG_ENC_ROTATED:
+            set_volume_percent(s_volume_percent + m->payload.rotation.delta * VOLUME_STEP_PERCENT);
+            break;
+        case MSG_ENC_SHORT_PRESS:
+            if (s_state == AUDIO_IDLE)         dev_play_first_indexed_track();
+            else if (s_state == AUDIO_PLAYING) set_state(AUDIO_PAUSED);
+            else                               set_state(AUDIO_PLAYING);
+            break;
+
+        default:
+            ESP_LOGD(TAG, "ignoring msg kind %d", (int)m->kind);
+            break;
+    }
+}
+
+// --------------------------- task body ---------------------------
+
+static void audio_task(void *arg) {
+    (void)arg;
+    ESP_LOGI(TAG, "task started, state=%s", state_name(s_state));
+
+    for (;;) {
+        // When playing, poll the queue without blocking so decode stays hot.
+        // Otherwise sleep until a command arrives.
+        msg_t msg;
+        TickType_t wait = (s_state == AUDIO_PLAYING) ? 0 : portMAX_DELAY;
+        if (xQueueReceive(s_queue, &msg, wait) == pdTRUE) {
+            handle_msg(&msg);
+        }
+
+        if (s_state == AUDIO_PLAYING) {
+            if (!decode_one_frame()) {
+                emit_track_ended();
+                handle_stop();
+            }
+        }
+    }
+}
+
+// --------------------------- public start ---------------------------
+
+esp_err_t audio_start(void) {
+    s_queue = xQueueCreate(AUDIO_QUEUE_DEPTH, sizeof(msg_t));
+    if (!s_queue) return ESP_ERR_NO_MEM;
+
+    s_mp3 = MP3InitDecoder();
+    if (!s_mp3) {
+        ESP_LOGE(TAG, "MP3InitDecoder failed");
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t err = i2s_init();
+    if (err != ESP_OK) { ESP_LOGE(TAG, "i2s_init: %s", esp_err_to_name(err)); return err; }
+
+    // Persistent control surface.
+    bus_subscribe(MSG_AUDIO_PLAY,       s_queue);
+    bus_subscribe(MSG_AUDIO_PAUSE,      s_queue);
+    bus_subscribe(MSG_AUDIO_RESUME,     s_queue);
+    bus_subscribe(MSG_AUDIO_STOP,       s_queue);
+    bus_subscribe(MSG_AUDIO_SET_VOLUME, s_queue);
+    // Phase 3 dev hooks — remove when Phase 4's playback/ subscribes instead.
+    bus_subscribe(MSG_ENC_ROTATED,      s_queue);
+    bus_subscribe(MSG_ENC_SHORT_PRESS,  s_queue);
+
+    BaseType_t ok = xTaskCreatePinnedToCore(
+        audio_task, "audio_task", AUDIO_TASK_STACK, NULL,
+        AUDIO_TASK_PRIO, NULL, AUDIO_TASK_CORE);
+    return (ok == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
+}

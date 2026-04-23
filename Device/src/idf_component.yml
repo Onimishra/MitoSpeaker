@@ -4,3 +4,4 @@ dependencies:
   espressif/button: "^4.1.6"
   espressif/knob: "^1.0.2"
   abobija/rc522: "^3.4.3"
+  chmorgan/esp-libhelix-mp3: "^1.0.3"

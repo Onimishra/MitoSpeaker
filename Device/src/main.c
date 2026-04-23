@@ -1,6 +1,7 @@
 // main.c — firmware entry. Owns only the startup sequence; every subsystem
 // of substance lives in its own actor.
 
+#include "audio.h"
 #include "bus.h"
 #include "controls.h"
 #include "leds.h"
@@ -55,6 +56,11 @@ void app_main(void) {
     if (rfid_err != ESP_OK) {
         ESP_LOGE(TAG, "rfid_start failed: %s — continuing without RFID",
                  esp_err_to_name(rfid_err));
+    }
+
+    esp_err_t audio_err = audio_start();
+    if (audio_err != ESP_OK) {
+        ESP_LOGE(TAG, "audio_start failed: %s", esp_err_to_name(audio_err));
     }
 
     // Phase 0 smoke test stays in for now: confirms bus + leds are alive.
