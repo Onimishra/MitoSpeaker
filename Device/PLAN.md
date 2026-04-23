@@ -129,7 +129,7 @@ The product starts working here. Insert card → music plays.
 
 ---
 
-## Phase 5 — LED feedback 🟡 awaiting hardware verification
+## Phase 5 — LED feedback ✅ (web pulse untested; needs Phase 7)
 
 Visual feedback per the full LED spec in AGENTS.md.
 
@@ -143,7 +143,9 @@ Visual feedback per the full LED spec in AGENTS.md.
 - ✅ Debug heartbeat: 1 Hz dim-white blink on the on-board LED when running.
 - ✅ Web-mode breathing blue pulse (2 s period). Subscriber wired; publisher is Phase 7.
 - ✅ Error publishes wired from `main.c` startup: NVS, SD mount, audio init, RFID init → codes 7 / 1 / 3 / 4.
-- 🟡 Hardware verification: wire the ring, flash, observe boot preview → rotate → card insert → remove SD + reboot for error code.
+- ✅ Hardware verification (Apr 2026): boot preview, volume bar with 0–5 % fine-grain ramp + half-step bar above 5 %, track-identity palette, error codes + debug-LED mirror, 1 s green boot burst. Web-mode pulse subscriber wired but untested until Phase 7 publishes it.
+  - *Wiring note logged:* the ring must share the ESP32's 5 V / VBUS rail, NOT the amp's supply. Shared rail with the amp causes audible crackle from WS2812 data-line HF noise. Production star-topology planning captured in `memory/project_speaker_bringup.md`.
+  - *Brightness default:* 10 % (open hardware); NVS-tunable via `MSG_LED_SET_MAX_BRIGHTNESS` from Phase 7 web UI.
 
 **Exit criterion:** all five animations visible and priority-correct on hardware; errors latch solid red; debug heartbeat visible.
 
@@ -262,3 +264,4 @@ These don't block any phase but should be resolved by the end of the correspondi
 - *(Apr 2026)* — Phase 4: playback orchestrator live, **MVP reached**. Card → playlist → audio, with full state machine (IDLE/PLAYING/PAUSED/TRACK_BOUNDARY/END_OF_PLAYLIST), resume_mode + auto_advance honored, prev/next semantics per AGENTS.md, volume with 1 %/5 % direction-aware stepping, NVS-persisted with 5 s debounce. Phase 3 dev hooks retired from `audio/` and `storage/`. Two new dev seeds (SelfTest auto-track-population, unknown-card auto-bind) temporarily in place until web UI. Along the way: fixed a type-pun bug in `content.c` (uint16_t capacity vs size_t* cast clobbered `playlist_config_t`; replaced with a bridge variable), bumped `CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH` to 4096 (NVS writes from the timer callback overflowed the default 2048), and cleaned up I2S enable/disable transitions with `i2s_channel_preload_data` on enable + full DMA-flush-then-wait on disable. Open crackle hypothesis updated from truncation to power-rail coupling.
 - *(Apr 2026)* — Phase 4 polish: tri-state `resume_mode` (PLAYLIST_START / TRACK_START / POSITION), CBR-approximation MP3 seek with ID3v2 skip, end-of-playlist cursor wrap. Confirmed the Phase 3 crackle was shared-power-rail coupling (phone-charger A/B); DFR1026 in final build will solve it.
 - *(Apr 2026)* — Phase 5: LED feedback actor. Two WS2812 strands (debug + user-facing ring on GPIO 38), state-machine with explicit priority ladder (error > web > volume > track > boot), fade engine with FADE_IN/HOLD/FADE_OUT phases, warm-yellow volume bar with 24-position mapping through a diffuser, 4-color track palette (green/blue/purple/bright-yellow), solid-red error codes with debug-LED mirror, 1 Hz heartbeat on the on-board LED. Startup errors from main.c now surface on the ring.
+- *(Apr 2026)* — Phase 5 verified on hardware. LEDs actor live with ring (GPIO 38) and debug (GPIO 48) on separate RMT channels, priority-laddered animations, NVS-backed global brightness cap (default 10 %), 0–5 % fine-grain volume ramp on LED 0, 4-colour track palette. On-board LED now silent except for a 1 s dim-green burst after all actors start. New wiring rule logged: ring must be on the ESP32's 5 V rail, not the amp's — otherwise WS2812 data-line noise makes the speaker crackle.

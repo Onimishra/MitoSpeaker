@@ -123,6 +123,15 @@ void app_main(void) {
         ESP_LOGE(TAG, "playback_start failed: %s", esp_err_to_name(playback_err));
     }
 
+    // Announce that every actor has been kicked off. The leds actor uses
+    // this to fire the on-board debug LED's one-shot green burst (and only
+    // if no earlier startup latched the ring into error). Future actors
+    // can listen too if they need "everything's up" semantics.
+    {
+        msg_t m = { .kind = MSG_SYSTEM_READY };
+        bus_publish(&m);
+    }
+
     ESP_LOGI(TAG, "boot complete; main idle");
     // Future phases: power_start(), webui_start_lazy().
 }

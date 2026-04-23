@@ -23,6 +23,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "nvs.h"
 
 #include "led_strip.h"
 
@@ -36,6 +37,15 @@
 #define LEDS_TASK_PRIO            4
 #define LEDS_TASK_CORE            0
 #define LEDS_TICK_MS             30   // ~33 Hz
+
+// User-facing max brightness cap (0..100 %) applied to every normal
+// animation. Error display uses raw colors (ignores the cap) so the
+// diagnostic stays loud. Persisted in NVS so the setting survives reboot;
+// the web UI in Phase 7 will expose it as a slider by publishing
+// MSG_LED_SET_MAX_BRIGHTNESS.
+#define LEDS_DEFAULT_MAX_BRIGHTNESS_PERCENT   10
+#define LEDS_NVS_NAMESPACE                    "mito"
+#define LEDS_NVS_KEY_MAX_BRIGHTNESS           "led_max"
 
 // Animation timing.
 #define BOOT_FADE_IN_MS         500
@@ -70,12 +80,13 @@ static const uint8_t TRACK_PALETTE[][3] = {
 };
 #define TRACK_PALETTE_LEN (sizeof(TRACK_PALETTE) / sizeof(TRACK_PALETTE[0]))
 
-// Debug heartbeat.
-#define HEARTBEAT_PERIOD_MS   1000
-#define HEARTBEAT_ON_MS        100
-#define HEARTBEAT_R            16
-#define HEARTBEAT_G            16
-#define HEARTBEAT_B            16   // dim white
+// Debug LED — one-shot green burst on successful boot, otherwise off.
+// Red overlay when the ring is in error state (so a dev sees the error
+// even if the ring cable isn't connected).
+#define DEBUG_READY_BURST_MS  1000   // green burst duration
+#define DEBUG_READY_R            0
+#define DEBUG_READY_G           64
+#define DEBUG_READY_B            0   // dim green, easily visible at arm's length
 
 static const char *TAG = "leds";
 
@@ -112,6 +123,20 @@ static int ring_priority(ring_state_t s) {
 static QueueHandle_t     s_queue;
 static led_strip_handle_t s_ring;
 static led_strip_handle_t s_debug;
+
+// 0..100 %. Applied globally by scale_u8() to every rendered color except
+// errors (raw) and the debug burst (its own fixed intensity).
+static uint8_t s_max_brightness_percent = LEDS_DEFAULT_MAX_BRIGHTNESS_PERCENT;
+
+// Debug LED state.
+typedef enum {
+    DEBUG_OFF,             // silent (default, and after the ready-burst fades)
+    DEBUG_READY_BURST,     // showing 1 s green burst, triggered by MSG_SYSTEM_READY
+} debug_state_t;
+
+static debug_state_t s_debug_state      = DEBUG_OFF;
+static TickType_t    s_debug_start_tick = 0;
+static bool          s_debug_dirty      = true;  // force at least one render on state change
 
 static ring_state_t s_ring_state = RING_OFF;
 static phase_t      s_phase;
@@ -254,28 +279,57 @@ static float current_brightness(void) {
 
 // --------------------------- rendering ---------------------------
 
+// Scale an 8-bit channel by (a) the per-render fade envelope [0..1] and
+// (b) the user-configurable global brightness cap (0..100 %). Both factors
+// multiply, so a "full" LED during a HOLD phase at 20 % max brightness is
+// 20 % of raw; a "half-step" LED (fade × 0.5) at 20 % max is 10 % of raw.
+// Error rendering skips this helper — errors always run at raw intensity.
 static inline uint8_t scale_u8(uint8_t v, float f) {
-    float r = (float)v * f;
-    if (r < 0) r = 0; if (r > 255) r = 255;
+    float r = (float)v * f * ((float)s_max_brightness_percent / 100.0f);
+    if (r < 0)   r = 0;
+    if (r > 255) r = 255;
     return (uint8_t)r;
 }
 
+// Volume rendering has two zones:
+//   - 0..5 %  (kid-quiet fine-step range): LED 0's brightness ramps with
+//     volume, 20 %-of-full per 1 %-step. Vol 5 → LED 0 at 100 % brightness.
+//   - 5..100 %: standard half-step bar. position = ceil(vol * 24 / 100);
+//     each position is a half-step, two positions per LED.
+// The two zones meet smoothly at vol=5 (LED 0 full brightness either way).
 static void render_volume_bar(float fade) {
-    // See AGENTS.md: position = ceil(volume * 24 / 100), full LEDs = pos/2,
-    // half LED if pos is odd. Ensures any non-zero volume shows >= half LED.
-    int position = (s_volume_percent == 0)
-                   ? 0
-                   : (int)(((uint32_t)s_volume_percent * 24u + 99u) / 100u);
+    uint8_t vol = s_volume_percent;
+
+    // Clear all LEDs first so both branches can just fill what they need.
+    for (int i = 0; i < LEDS_RING_COUNT; i++) {
+        led_strip_set_pixel(s_ring, i, 0, 0, 0);
+    }
+
+    if (vol == 0) return;
+
+    if (vol <= 5) {
+        // Fine-grained ramp on LED 0.
+        float led0 = (float)vol / 5.0f;          // 0.2, 0.4, 0.6, 0.8, 1.0
+        float b    = fade * led0;
+        led_strip_set_pixel(s_ring, 0,
+            scale_u8(VOL_R, b), scale_u8(VOL_G, b), scale_u8(VOL_B, b));
+        return;
+    }
+
+    // Normal half-step bar for vol > 5.
+    int position = (int)(((uint32_t)vol * 24u + 99u) / 100u);
     if (position > 24) position = 24;
-    int num_full = position / 2;
-    bool has_half = (position % 2) == 1;
+    int num_full   = position / 2;
+    bool has_half  = (position % 2) == 1;
 
     for (int i = 0; i < LEDS_RING_COUNT; i++) {
         float b = 0.0f;
-        if (i < num_full)            b = fade;
+        if (i < num_full)                   b = fade;
         else if (i == num_full && has_half) b = fade * 0.5f;
-        led_strip_set_pixel(s_ring, i,
-            scale_u8(VOL_R, b), scale_u8(VOL_G, b), scale_u8(VOL_B, b));
+        if (b > 0.0f) {
+            led_strip_set_pixel(s_ring, i,
+                scale_u8(VOL_R, b), scale_u8(VOL_G, b), scale_u8(VOL_B, b));
+        }
     }
 }
 
@@ -343,24 +397,77 @@ static void render_ring(void) {
     led_strip_refresh(s_ring);
 }
 
+// Debug LED: mirrors error state as solid red, otherwise renders based
+// on s_debug_state. Only refreshes when the desired pixel value changes
+// to avoid hammering RMT every tick.
 static void render_debug(void) {
-    // Mirror error: solid red overrides heartbeat so a dev sees the error
-    // even if the ring cable is unplugged.
+    uint8_t r = 0, g = 0, b = 0;
+
     if (s_ring_state == RING_ERROR) {
-        led_strip_set_pixel(s_debug, 0, ERR_R, ERR_G, ERR_B);
-        led_strip_refresh(s_debug);
-        return;
+        r = ERR_R; g = ERR_G; b = ERR_B;
+    } else if (s_debug_state == DEBUG_READY_BURST) {
+        uint32_t elapsed = pdTICKS_TO_MS(xTaskGetTickCount() - s_debug_start_tick);
+        if (elapsed < DEBUG_READY_BURST_MS) {
+            r = DEBUG_READY_R; g = DEBUG_READY_G; b = DEBUG_READY_B;
+        } else {
+            s_debug_state = DEBUG_OFF;
+            s_debug_dirty = true;  // force one more refresh to clear the pixel
+        }
     }
 
-    // 1 Hz heartbeat: 100 ms on, 900 ms off.
-    uint32_t ms_in_period = pdTICKS_TO_MS(xTaskGetTickCount()) % HEARTBEAT_PERIOD_MS;
-    bool on = ms_in_period < HEARTBEAT_ON_MS;
-    led_strip_set_pixel(s_debug, 0,
-        on ? HEARTBEAT_R : 0, on ? HEARTBEAT_G : 0, on ? HEARTBEAT_B : 0);
-    led_strip_refresh(s_debug);
+    // Cache the last pixel to avoid a refresh every tick. The debug LED is
+    // static most of the time — no need to spam the RMT peripheral.
+    static uint8_t last_r = 0xFF, last_g = 0xFF, last_b = 0xFF;
+    if (s_debug_dirty || r != last_r || g != last_g || b != last_b) {
+        led_strip_set_pixel(s_debug, 0, r, g, b);
+        led_strip_refresh(s_debug);
+        last_r = r; last_g = g; last_b = b;
+        s_debug_dirty = false;
+    }
 }
 
 // --------------------------- message dispatch ---------------------------
+
+// NVS-backed brightness. Saves are immediate (no debounce) — brightness
+// changes are rare and user-initiated, not rapid like encoder rotations.
+// If that changes (e.g. a continuous slider in the web UI), add a
+// FreeRTOS-timer debounce the same way playback does for volume.
+static void save_max_brightness_to_nvs(uint8_t pct) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(LEDS_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) { ESP_LOGW(TAG, "nvs_open: %s", esp_err_to_name(err)); return; }
+    err = nvs_set_u8(h, LEDS_NVS_KEY_MAX_BRIGHTNESS, pct);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "saved max brightness=%u%% to NVS", (unsigned)pct);
+    } else {
+        ESP_LOGW(TAG, "nvs_set led_max: %s", esp_err_to_name(err));
+    }
+}
+
+// Trigger the debug-LED green burst. Ignored if the ring has already
+// latched into error state, so a troubled boot doesn't get a misleading
+// green celebration on the debug LED.
+static void handle_system_ready(void) {
+    if (s_ring_state == RING_ERROR) {
+        ESP_LOGI(TAG, "system ready arrived, but ring is in ERROR state — skipping debug burst");
+        return;
+    }
+    ESP_LOGI(TAG, "system ready — debug LED green burst for %d ms", DEBUG_READY_BURST_MS);
+    s_debug_state      = DEBUG_READY_BURST;
+    s_debug_start_tick = xTaskGetTickCount();
+    s_debug_dirty      = true;
+}
+
+static void handle_set_max_brightness(uint8_t pct) {
+    if (pct > 100) pct = 100;
+    if (pct == s_max_brightness_percent) return;
+    ESP_LOGI(TAG, "max brightness %u%% -> %u%%",
+             (unsigned)s_max_brightness_percent, (unsigned)pct);
+    s_max_brightness_percent = pct;
+    save_max_brightness_to_nvs(pct);
+}
 
 static void on_msg(const msg_t *m) {
     switch (m->kind) {
@@ -386,6 +493,12 @@ static void on_msg(const msg_t *m) {
             break;
         case MSG_LED_ERROR:
             handle_error(m->payload.error.code);
+            break;
+        case MSG_LED_SET_MAX_BRIGHTNESS:
+            handle_set_max_brightness(m->payload.volume.level);
+            break;
+        case MSG_SYSTEM_READY:
+            handle_system_ready();
             break;
         default:
             ESP_LOGD(TAG, "unexpected msg kind %d", (int)m->kind);
@@ -437,22 +550,41 @@ static esp_err_t init_strip(int gpio, int count, led_strip_handle_t *out) {
 
 // --------------------------- public API ---------------------------
 
+// Load the persisted max brightness. Silently falls back to the
+// compile-time default if NVS isn't ready yet, the namespace doesn't
+// exist, or the key isn't set (first boot).
+static void load_max_brightness_from_nvs(void) {
+    nvs_handle_t h;
+    if (nvs_open(LEDS_NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t v = LEDS_DEFAULT_MAX_BRIGHTNESS_PERCENT;
+    if (nvs_get_u8(h, LEDS_NVS_KEY_MAX_BRIGHTNESS, &v) == ESP_OK) {
+        if (v > 100) v = 100;
+        s_max_brightness_percent = v;
+        ESP_LOGI(TAG, "loaded max brightness=%u%% from NVS", (unsigned)v);
+    }
+    nvs_close(h);
+}
+
 esp_err_t leds_start(void) {
     s_queue = xQueueCreate(LEDS_QUEUE_DEPTH, sizeof(msg_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
+
+    load_max_brightness_from_nvs();
 
     esp_err_t err = init_strip(PIN_LEDS_RING, LEDS_RING_COUNT, &s_ring);
     if (err != ESP_OK) return err;
     err = init_strip(PIN_LEDS_DEBUG, LEDS_DEBUG_COUNT, &s_debug);
     if (err != ESP_OK) return err;
 
-    bus_subscribe(MSG_TEST_BLINK,         s_queue);
-    bus_subscribe(MSG_LED_BOOT_PREVIEW,   s_queue);
-    bus_subscribe(MSG_LED_VOLUME_SHOW,    s_queue);
-    bus_subscribe(MSG_LED_TRACK_SHOW,     s_queue);
-    bus_subscribe(MSG_LED_WEB_MODE_PULSE, s_queue);
-    bus_subscribe(MSG_LED_CLEAR,          s_queue);
-    bus_subscribe(MSG_LED_ERROR,          s_queue);
+    bus_subscribe(MSG_TEST_BLINK,              s_queue);
+    bus_subscribe(MSG_LED_BOOT_PREVIEW,        s_queue);
+    bus_subscribe(MSG_LED_VOLUME_SHOW,         s_queue);
+    bus_subscribe(MSG_LED_TRACK_SHOW,          s_queue);
+    bus_subscribe(MSG_LED_WEB_MODE_PULSE,      s_queue);
+    bus_subscribe(MSG_LED_CLEAR,               s_queue);
+    bus_subscribe(MSG_LED_ERROR,               s_queue);
+    bus_subscribe(MSG_LED_SET_MAX_BRIGHTNESS,  s_queue);
+    bus_subscribe(MSG_SYSTEM_READY,            s_queue);
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         leds_task, "leds_task", LEDS_TASK_STACK, NULL,

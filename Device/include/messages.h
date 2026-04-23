@@ -24,8 +24,9 @@ typedef enum {
     MSG_LED_TRACK_SHOW,
     MSG_LED_WEB_MODE_PULSE,
     MSG_LED_CLEAR,
-    MSG_LED_BOOT_PREVIEW,   // volume display with fade-in; sent once at startup
-    MSG_LED_ERROR,          // red pattern; latches until power-cycle
+    MSG_LED_BOOT_PREVIEW,          // volume display with fade-in; sent once at startup
+    MSG_LED_ERROR,                 // red pattern; latches until power-cycle
+    MSG_LED_SET_MAX_BRIGHTNESS,    // 0..100 cap applied to all user-facing animations; NVS-persisted
 
     // ---- controls (produces) ----
     MSG_BTN_NEXT_PRESSED,
@@ -53,6 +54,7 @@ typedef enum {
     MSG_WEB_MODE_ENTERED,
     MSG_WEB_MODE_EXITED,
     MSG_SHUTDOWN_GRACEFUL,
+    MSG_SYSTEM_READY,        // published by main.c after every actor has started; triggers the debug-LED green burst
 
     // ---- storage ----
     MSG_STATE_SAVE_REQUEST,
