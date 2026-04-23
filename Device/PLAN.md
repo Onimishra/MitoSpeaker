@@ -156,18 +156,26 @@ Visual feedback per the full LED spec in AGENTS.md.
 
 ---
 
-## Phase 6 — Power management ⬜
+## Phase 6 — Power management ✅ (blind-verified; final hardware test deferred to DFR1026 arrival)
 
-Graceful shutdown sequence. Best done with the final assembled board.
+Graceful shutdown sequence. User is coding blind (no DFR1026 wired yet) and will verify via log trace; hardware test deferred to when the DFR arrives. Revised scope after Phase 6 discussion:
 
-- ⬜ `power/` actor consuming encoder long-press events. States: `ON`, `GRACEFUL_SHUTDOWN`, `HARD_SHUTDOWN`.
-- ⬜ On 5 s hold: publish `MSG_SHUTDOWN_GRACEFUL`; `playback/` stops audio and flushes state; `storage/` flushes pending writes; `power/` then asserts KEY line to the DFR1026 for 10 s.
-- ⬜ On 10 s hold: immediate KEY assert (best-effort state flush in the window available).
-- ⬜ Short press on `OFF` state: handled entirely by the power board; firmware just boots fresh.
+- ✅ 10 s hard shutdown is **not** a firmware concern — DFR1026 handles it entirely in hardware via its own KEY long-press logic. `MSG_ENC_HELD_10S` stays in the enum for stability but nothing subscribes; the controls actor no longer registers a 10 s callback.
+- ✅ `controls/` adds a 3 s encoder long-press threshold (`MSG_ENC_HOLD_3S`) and tracks a "priming" flag. Release between 3 s and 5 s publishes `MSG_ENC_HOLD_CANCELLED`. Both bypass the LOCKED (web-mode) substate so users can always power off.
+- ✅ `leds/` adds `RING_SHUTDOWN_PRIMING` (fills the ring one LED at a time at 50 % brightness over 2 s — at 5 s the ring is complete) and `RING_SHUTDOWN_FADE` (all 12 fade to black over 500 ms). Priority sits just below ERROR so shutdown visuals aren't preempted by volume/track. Debug LED goes solid dim-white on shutdown commit and stays until power cuts.
+- ✅ `power/` actor (new):
+  - Subscribes `MSG_ENC_HELD_5S`.
+  - Sequence: publish `MSG_SHUTDOWN_GRACEFUL` → publish `MSG_AUDIO_STOP` → 1.5 s settle → drive `PIN_POWER_KEY` (GPIO 47) low for 11 s → expected outcome is the DFR cutting power before the delay completes.
+- ✅ `playback/` subscribes `MSG_SHUTDOWN_GRACEFUL`: saves final `playback_state`, cancels the volume debounce timer, force-writes volume to NVS.
+- ✅ `pins.h` reserves `PIN_POWER_KEY = GPIO 47` (output, active-low assumed; flip one constant if real board polarity inverts).
+- ✅ `pins.h` reserves `PIN_BATTERY_ADC = GPIO 1` for a future voltage-divider based battery monitor (DFR doesn't expose battery voltage to the MCU; needs a 100 kΩ / 47 kΩ divider or similar from battery+ to stay under 3.3 V).
+- ✅ Blind verification on the bench (Apr 2026): 3 s priming fill, release-to-cancel, 5 s commit path all confirmed via log trace + ring/debug-LED behavior. Ring fades to black exactly once (single-latch fix), stays black through the full KEY-assert window; debug LED solid dim-white until power would cut.
+- ✅ Shutdown-sequence lockouts added: `controls/` enters `CTRL_SHUTDOWN` (drops every input), `playback/` enters `PB_SHUTTING_DOWN` (drops RFID + audio-feedback + button + encoder events). Without this lockout, yanking and reinserting a card mid-shutdown could start fresh playback. Storage's atomic-rename writes cover any mid-write power interruption without explicit FatFs unmount.
+- 🟡 Final hardware check deferred: KEY-polarity + actual power-cut behavior can only be confirmed once the DFR1026 + LiPo arrive. If the real board wires KEY active-high instead of active-low, flip `PIN_POWER_KEY_ACTIVE_LEVEL` / `..._RELEASED_LEVEL` in `power.c`.
 
-**Exit criterion:** long-press at any point during playback cleanly shuts down; resume mode picks up where it left off on next boot.
+**Exit criterion (hardware verification):** holding the encoder 5 s cleanly shuts down — state + volume persisted, ring fades, debug LED solid, power cuts via DFR. Reboot after power-cut picks up at the same track/position.
 
-**Hardware needed:** final assembled board with DFR1026 KEY line wired to an ESP32 GPIO.
+**Hardware needed:** DFR1026, LiPo battery, KEY line wired to GPIO 47. Optional: battery+ → voltage divider → GPIO 1 for level reading.
 
 ---
 
@@ -265,3 +273,4 @@ These don't block any phase but should be resolved by the end of the correspondi
 - *(Apr 2026)* — Phase 4 polish: tri-state `resume_mode` (PLAYLIST_START / TRACK_START / POSITION), CBR-approximation MP3 seek with ID3v2 skip, end-of-playlist cursor wrap. Confirmed the Phase 3 crackle was shared-power-rail coupling (phone-charger A/B); DFR1026 in final build will solve it.
 - *(Apr 2026)* — Phase 5: LED feedback actor. Two WS2812 strands (debug + user-facing ring on GPIO 38), state-machine with explicit priority ladder (error > web > volume > track > boot), fade engine with FADE_IN/HOLD/FADE_OUT phases, warm-yellow volume bar with 24-position mapping through a diffuser, 4-color track palette (green/blue/purple/bright-yellow), solid-red error codes with debug-LED mirror, 1 Hz heartbeat on the on-board LED. Startup errors from main.c now surface on the ring.
 - *(Apr 2026)* — Phase 5 verified on hardware. LEDs actor live with ring (GPIO 38) and debug (GPIO 48) on separate RMT channels, priority-laddered animations, NVS-backed global brightness cap (default 10 %), 0–5 % fine-grain volume ramp on LED 0, 4-colour track palette. On-board LED now silent except for a 1 s dim-green burst after all actors start. New wiring rule logged: ring must be on the ESP32's 5 V rail, not the amp's — otherwise WS2812 data-line noise makes the speaker crackle.
+- *(Apr 2026)* — Phase 6 closed (blind-verified, awaiting DFR hardware). Power actor drives PIN_POWER_KEY after a 1.5 s settle; controls + playback both gain shutdown states that drop all input during the 11 s KEY window so a card swap or stray button press can't kick off fresh playback mid-power-off. LED ring priming fills 3→5 s, fades to black once on commit, debug LED solid until cut. The DFR1026 doesn't expose battery voltage to the MCU; PIN_BATTERY_ADC (GPIO 1) reserved for a future voltage-divider-based reading. 10 s hard shutdown stays entirely in DFR hardware — no firmware counterpart.

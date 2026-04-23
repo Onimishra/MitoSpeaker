@@ -52,5 +52,16 @@
 #define PIN_RFID_CS               9
 #define PIN_RFID_RST              2
 
-// -------- Pins to be claimed by later phases --------
-// Power (Phase 6): KEY line to DFR1026.
+// -------- Power (Phase 6) --------
+// KEY is the DFR1026's power-control input. The board treats it like its
+// physical power button: long-asserted-low (≥10 s) triggers a hard cut,
+// short press toggles power on. Firmware drives this pin low for 10 s as
+// the final step of a graceful shutdown. Default is high (released).
+#define PIN_POWER_KEY            47
+
+// -------- Battery monitor (deferred — requires external voltage divider) --------
+// The DFR1026 does not expose battery voltage to the MCU. Future hardware
+// should add a resistor divider from battery+ (e.g. 100 kΩ / 47 kΩ to keep
+// max < 3.3 V) to this ADC-capable pin. Reading is deferred until the
+// divider physically exists. GPIO 1 = ADC1_CH0 on ESP32-S3.
+#define PIN_BATTERY_ADC           1

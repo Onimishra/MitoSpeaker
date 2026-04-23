@@ -33,8 +33,10 @@ typedef enum {
     MSG_BTN_PREV_PRESSED,
     MSG_ENC_ROTATED,
     MSG_ENC_SHORT_PRESS,
-    MSG_ENC_HELD_5S,
-    MSG_ENC_HELD_10S,
+    MSG_ENC_HOLD_3S,         // encoder held past 3 s — leds start the shutdown-priming fill
+    MSG_ENC_HOLD_CANCELLED,  // encoder released between 3 s and 5 s — priming aborts
+    MSG_ENC_HELD_5S,         // encoder held past 5 s — graceful shutdown trigger
+    MSG_ENC_HELD_10S,        // kept for enum stability; firmware doesn't subscribe (DFR handles 10 s hardware-side)
     MSG_CHORD_HELD_5S,
 
     // ---- rfid (produces) ----

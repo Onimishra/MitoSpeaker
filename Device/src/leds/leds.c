@@ -57,6 +57,13 @@
 #define TRACK_FADE_OUT_MS       500
 #define WEB_PULSE_PERIOD_MS    2000
 
+// Shutdown: the encoder-hold priming animation fills the ring one LED at
+// a time over 2 s (3 s → 5 s of hold). At 5 s the user has committed;
+// ring fades to black while the shutdown sequence runs.
+#define SHUTDOWN_PRIMING_DURATION_MS  2000
+#define SHUTDOWN_PRIMING_BRIGHTNESS   0.5f  // half, same intensity as the volume half-step
+#define SHUTDOWN_FADE_OUT_MS           500
+
 // Colors (R, G, B) — WS2812 raw values.
 #define VOL_R 255
 #define VOL_G 180
@@ -98,7 +105,9 @@ typedef enum {
     RING_VOLUME_SHOW,
     RING_TRACK_SHOW,
     RING_WEB_PULSE,
-    RING_ERROR,    // latched
+    RING_SHUTDOWN_PRIMING, // encoder held 3s..5s: fill ring at half brightness
+    RING_SHUTDOWN_FADE,    // user committed (≥5s): ring fades to black, power actor is cutting power
+    RING_ERROR,            // latched
 } ring_state_t;
 
 typedef enum {
@@ -108,14 +117,19 @@ typedef enum {
 } phase_t;
 
 // Each state's priority for preemption. Higher number wins.
+// SHUTDOWN_FADE sits just below ERROR because once the user has committed
+// to power-off we don't want volume/track pops to distract them — the
+// ring is on its way to silence.
 static int ring_priority(ring_state_t s) {
     switch (s) {
-        case RING_OFF:           return 0;
-        case RING_BOOT_PREVIEW:  return 1;
-        case RING_TRACK_SHOW:    return 2;
-        case RING_VOLUME_SHOW:   return 3;
-        case RING_WEB_PULSE:     return 4;
-        case RING_ERROR:         return 5;
+        case RING_OFF:               return 0;
+        case RING_BOOT_PREVIEW:      return 1;
+        case RING_TRACK_SHOW:        return 2;
+        case RING_VOLUME_SHOW:       return 3;
+        case RING_WEB_PULSE:         return 4;
+        case RING_SHUTDOWN_PRIMING:  return 5;
+        case RING_SHUTDOWN_FADE:     return 6;
+        case RING_ERROR:             return 7;
     }
     return 0;
 }
@@ -130,8 +144,9 @@ static uint8_t s_max_brightness_percent = LEDS_DEFAULT_MAX_BRIGHTNESS_PERCENT;
 
 // Debug LED state.
 typedef enum {
-    DEBUG_OFF,             // silent (default, and after the ready-burst fades)
-    DEBUG_READY_BURST,     // showing 1 s green burst, triggered by MSG_SYSTEM_READY
+    DEBUG_OFF,                 // silent (default, and after the ready-burst fades)
+    DEBUG_READY_BURST,         // 1 s dim-green burst, triggered by MSG_SYSTEM_READY
+    DEBUG_SHUTDOWN_ACTIVE,     // solid on during graceful shutdown; stays until power cuts
 } debug_state_t;
 
 static debug_state_t s_debug_state      = DEBUG_OFF;
@@ -151,14 +166,22 @@ static uint8_t      s_error_code;       // for ERROR
 // WEB_PULSE tracks its own continuous phase (no hold/fade semantics).
 static TickType_t   s_web_start_tick;
 
+// Latched once SHUTDOWN_FADE's fade-out completes. Stops advance_phase_if_due
+// from re-entering PHASE_FADE_OUT (which would reset the fade envelope and
+// make the ring pulse between half brightness and zero every 500 ms while
+// we wait for the DFR to cut power).
+static bool         s_shutdown_fade_halted = false;
+
 static const char *state_name(ring_state_t s) {
     switch (s) {
-        case RING_OFF:          return "OFF";
-        case RING_BOOT_PREVIEW: return "BOOT_PREVIEW";
-        case RING_VOLUME_SHOW:  return "VOLUME_SHOW";
-        case RING_TRACK_SHOW:   return "TRACK_SHOW";
-        case RING_WEB_PULSE:    return "WEB_PULSE";
-        case RING_ERROR:        return "ERROR";
+        case RING_OFF:               return "OFF";
+        case RING_BOOT_PREVIEW:      return "BOOT_PREVIEW";
+        case RING_VOLUME_SHOW:       return "VOLUME_SHOW";
+        case RING_TRACK_SHOW:        return "TRACK_SHOW";
+        case RING_WEB_PULSE:         return "WEB_PULSE";
+        case RING_SHUTDOWN_PRIMING:  return "SHUTDOWN_PRIMING";
+        case RING_SHUTDOWN_FADE:     return "SHUTDOWN_FADE";
+        case RING_ERROR:             return "ERROR";
     }
     return "?";
 }
@@ -210,6 +233,33 @@ static void handle_web_mode_pulse(void) {
     }
 }
 
+// Enter the priming animation: one LED per ~167 ms at half brightness,
+// filling the ring over 2 s so t=5 s is all 12 lit. Preempts volume/track/
+// boot/web-pulse by priority. s_phase is set to HOLD because the per-LED
+// timing is driven off s_phase_start_tick directly (no FADE_IN/OUT).
+static void handle_shutdown_priming(void) {
+    try_enter(RING_SHUTDOWN_PRIMING, PHASE_HOLD, SHUTDOWN_PRIMING_DURATION_MS);
+}
+
+// Priming was cancelled (user released between 3 s and 5 s). Drop back to
+// OFF so the next real animation can take over.
+static void handle_shutdown_cancel(void) {
+    if (s_ring_state == RING_SHUTDOWN_PRIMING) {
+        ESP_LOGI(TAG, "ring SHUTDOWN_PRIMING -> OFF (cancelled)");
+        s_ring_state = RING_OFF;
+    }
+}
+
+// User committed to shutdown (held past 5 s). Fade the ring to black over
+// ~500 ms so there's a visible "goodbye" before power is cut. Debug LED
+// simultaneously goes solid on and stays there until the DFR cuts power.
+static void handle_shutdown_active(void) {
+    try_enter(RING_SHUTDOWN_FADE, PHASE_FADE_OUT, SHUTDOWN_FADE_OUT_MS);
+    s_shutdown_fade_halted = false;   // one fade allowed; latched below after it completes
+    s_debug_state = DEBUG_SHUTDOWN_ACTIVE;
+    s_debug_dirty = true;
+}
+
 static void handle_clear(void) {
     // No-op in error state (latched).
     if (s_ring_state == RING_ERROR) return;
@@ -235,6 +285,17 @@ static void advance_phase_if_due(void) {
         return;  // these states are continuous or done-until-preemption
     }
 
+    // Priming stays lit while the user holds. It never auto-advances from
+    // its HOLD — we either transition to SHUTDOWN_FADE (on MSG_ENC_HELD_5S)
+    // or back to OFF (on MSG_ENC_HOLD_CANCELLED). No time-based exit.
+    if (s_ring_state == RING_SHUTDOWN_PRIMING) return;
+
+    // Once the shutdown fade has finished, stay put indefinitely. Without
+    // this check, re-entering PHASE_FADE_OUT would reset the tick and the
+    // envelope would re-run from 1.0, making the ring visibly pulse until
+    // power is cut.
+    if (s_ring_state == RING_SHUTDOWN_FADE && s_shutdown_fade_halted) return;
+
     uint32_t elapsed = pdTICKS_TO_MS(xTaskGetTickCount() - s_phase_start_tick);
     if (elapsed < s_phase_duration_ms) return;
 
@@ -255,6 +316,17 @@ static void advance_phase_if_due(void) {
             }
             break;
         case PHASE_FADE_OUT:
+            if (s_ring_state == RING_SHUTDOWN_FADE) {
+                // Stay at RING_SHUTDOWN_FADE at 0 brightness instead of
+                // dropping back to OFF: once the fade completes, the
+                // DFR is expected to cut power imminently. Dropping to
+                // OFF could let a stray volume event light the ring
+                // back up during the final moments. Latch so we don't
+                // re-enter this case on every tick.
+                ESP_LOGI(TAG, "ring SHUTDOWN_FADE complete; waiting for power cut");
+                s_shutdown_fade_halted = true;
+                return;  // skip the phase_start_tick reset below
+            }
             ESP_LOGI(TAG, "ring %s -> OFF", state_name(s_ring_state));
             s_ring_state = RING_OFF;
             break;
@@ -264,10 +336,17 @@ static void advance_phase_if_due(void) {
 
 // Returns [0.0, 1.0] representing the current brightness envelope for the
 // active animation (fade-in goes 0→1, hold stays 1, fade-out goes 1→0).
+// For SHUTDOWN_FADE, once the fade completes we stay at 0 (we don't
+// auto-transition to OFF; see advance_phase_if_due).
 static float current_brightness(void) {
     if (s_ring_state == RING_OFF || s_ring_state == RING_ERROR) return 1.0f;
+    if (s_ring_state == RING_SHUTDOWN_FADE && s_shutdown_fade_halted) return 0.0f;
     uint32_t elapsed = pdTICKS_TO_MS(xTaskGetTickCount() - s_phase_start_tick);
-    if (elapsed >= s_phase_duration_ms) return (s_phase == PHASE_FADE_OUT) ? 0.0f : 1.0f;
+    if (elapsed >= s_phase_duration_ms) {
+        if (s_phase == PHASE_FADE_OUT) return 0.0f;
+        if (s_ring_state == RING_SHUTDOWN_PRIMING) return SHUTDOWN_PRIMING_BRIGHTNESS;
+        return 1.0f;
+    }
     float f = (float)elapsed / (float)s_phase_duration_ms;
     switch (s_phase) {
         case PHASE_FADE_IN:  return f;
@@ -375,6 +454,36 @@ static void render_error(void) {
     }
 }
 
+// Priming fill: at t=0 LED 0 lights at half brightness, at t=2s all 12
+// LEDs lit. lit_count = floor(elapsed / per_led_ms), clamped to 12.
+// Color matches the volume indicator (warm yellow-orange) for theme
+// consistency.
+static void render_shutdown_priming(void) {
+    uint32_t elapsed = pdTICKS_TO_MS(xTaskGetTickCount() - s_phase_start_tick);
+    int lit_count = (int)((elapsed * LEDS_RING_COUNT) / SHUTDOWN_PRIMING_DURATION_MS);
+    if (lit_count > LEDS_RING_COUNT) lit_count = LEDS_RING_COUNT;
+
+    float b = SHUTDOWN_PRIMING_BRIGHTNESS;
+    for (int i = 0; i < LEDS_RING_COUNT; i++) {
+        if (i < lit_count) {
+            led_strip_set_pixel(s_ring, i,
+                scale_u8(VOL_R, b), scale_u8(VOL_G, b), scale_u8(VOL_B, b));
+        } else {
+            led_strip_set_pixel(s_ring, i, 0, 0, 0);
+        }
+    }
+}
+
+// Shutdown fade: 12 LEDs at half brightness × fade envelope (1 → 0 over
+// SHUTDOWN_FADE_OUT_MS). Same warm yellow color as priming.
+static void render_shutdown_fade(float fade) {
+    float b = SHUTDOWN_PRIMING_BRIGHTNESS * fade;
+    for (int i = 0; i < LEDS_RING_COUNT; i++) {
+        led_strip_set_pixel(s_ring, i,
+            scale_u8(VOL_R, b), scale_u8(VOL_G, b), scale_u8(VOL_B, b));
+    }
+}
+
 static void render_ring(void) {
     switch (s_ring_state) {
         case RING_OFF:
@@ -393,18 +502,31 @@ static void render_ring(void) {
         case RING_TRACK_SHOW:
             render_track_bar(current_brightness());
             break;
+        case RING_SHUTDOWN_PRIMING:
+            render_shutdown_priming();
+            break;
+        case RING_SHUTDOWN_FADE:
+            render_shutdown_fade(current_brightness());
+            break;
     }
     led_strip_refresh(s_ring);
 }
 
-// Debug LED: mirrors error state as solid red, otherwise renders based
-// on s_debug_state. Only refreshes when the desired pixel value changes
-// to avoid hammering RMT every tick.
+// Debug LED: precedence is
+//   ring-in-ERROR > DEBUG_SHUTDOWN_ACTIVE > DEBUG_READY_BURST > DEBUG_OFF.
+// Error mirror uses solid red. Shutdown uses dim white. Ready-burst uses
+// dim green for 1 s. Otherwise off. Only refreshes on state change to
+// avoid hammering RMT every tick.
+#define DEBUG_SHUTDOWN_R   48
+#define DEBUG_SHUTDOWN_G   48
+#define DEBUG_SHUTDOWN_B   48   // dim white
 static void render_debug(void) {
     uint8_t r = 0, g = 0, b = 0;
 
     if (s_ring_state == RING_ERROR) {
         r = ERR_R; g = ERR_G; b = ERR_B;
+    } else if (s_debug_state == DEBUG_SHUTDOWN_ACTIVE) {
+        r = DEBUG_SHUTDOWN_R; g = DEBUG_SHUTDOWN_G; b = DEBUG_SHUTDOWN_B;
     } else if (s_debug_state == DEBUG_READY_BURST) {
         uint32_t elapsed = pdTICKS_TO_MS(xTaskGetTickCount() - s_debug_start_tick);
         if (elapsed < DEBUG_READY_BURST_MS) {
@@ -500,6 +622,15 @@ static void on_msg(const msg_t *m) {
         case MSG_SYSTEM_READY:
             handle_system_ready();
             break;
+        case MSG_ENC_HOLD_3S:
+            handle_shutdown_priming();
+            break;
+        case MSG_ENC_HOLD_CANCELLED:
+            handle_shutdown_cancel();
+            break;
+        case MSG_ENC_HELD_5S:
+            handle_shutdown_active();
+            break;
         default:
             ESP_LOGD(TAG, "unexpected msg kind %d", (int)m->kind);
             break;
@@ -585,6 +716,11 @@ esp_err_t leds_start(void) {
     bus_subscribe(MSG_LED_ERROR,               s_queue);
     bus_subscribe(MSG_LED_SET_MAX_BRIGHTNESS,  s_queue);
     bus_subscribe(MSG_SYSTEM_READY,            s_queue);
+    // Shutdown UX: ring reacts directly to encoder-hold events so the
+    // user gets visual feedback regardless of whether power/ is alive.
+    bus_subscribe(MSG_ENC_HOLD_3S,             s_queue);
+    bus_subscribe(MSG_ENC_HOLD_CANCELLED,      s_queue);
+    bus_subscribe(MSG_ENC_HELD_5S,             s_queue);
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         leds_task, "leds_task", LEDS_TASK_STACK, NULL,

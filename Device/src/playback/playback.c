@@ -63,6 +63,7 @@ typedef enum {
     PB_PAUSED,
     PB_TRACK_BOUNDARY,
     PB_END_OF_PLAYLIST,
+    PB_SHUTTING_DOWN,   // shutdown sequence in progress; drop all input until power cuts
 } pb_state_t;
 
 static QueueHandle_t  s_queue;
@@ -91,6 +92,7 @@ static const char *state_name(pb_state_t s) {
         case PB_PAUSED:          return "PAUSED";
         case PB_TRACK_BOUNDARY:  return "TRACK_BOUNDARY";
         case PB_END_OF_PLAYLIST: return "END_OF_PLAYLIST";
+        case PB_SHUTTING_DOWN:   return "SHUTTING_DOWN";
         default:                 return "?";
     }
 }
@@ -418,6 +420,11 @@ static void on_play_pause_pressed(void) {
             // Start the pending track.
             play_track(s_track_index, 0);
             break;
+        case PB_SHUTTING_DOWN:
+            // Unreachable — the task loop drains any incoming messages
+            // in PB_SHUTTING_DOWN before they reach dispatch. This case
+            // exists only to satisfy -Werror=switch.
+            break;
     }
 }
 
@@ -427,6 +434,29 @@ static void on_position_tick(const msg_t *m) {
     s_position_ms = m->payload.position.position_ms;
     // Don't persist every tick — event-driven saves (play, pause, track
     // change, card removal) cover the important cases without SD wear.
+}
+
+// Final persistence pass before the power board cuts the rail. Called
+// synchronously from the playback task when MSG_SHUTDOWN_GRACEFUL
+// arrives. Saves current playback_state and forces any pending volume
+// NVS write through (normally that write is debounced 5 s, which may be
+// longer than we have left before KEY asserts).
+static void on_shutdown_graceful(void) {
+    ESP_LOGI(TAG, "graceful shutdown — flushing state");
+    if (s_state == PB_PLAYING || s_state == PB_PAUSED || s_state == PB_TRACK_BOUNDARY) {
+        content_set_playback_state(s_playlist_id, s_track_index, s_position_ms);
+    }
+    if (s_volume_nvs_dirty) {
+        // Cancel the pending debounce timer and save immediately.
+        xTimerStop(s_vol_debounce, 0);
+        volume_debounce_cb(NULL);
+    }
+    // Lock the orchestrator: any remaining RFID insert/remove, audio
+    // TRACK_ENDED or POSITION_TICK, button, or encoder events that land
+    // in our queue during the 1.5 s settle + 11 s KEY window get dropped
+    // at the top of the task loop so we don't, for example, start playing
+    // a different playlist because the user tapped the card mid-shutdown.
+    set_state(PB_SHUTTING_DOWN);
 }
 
 static void on_track_ended(void) {
@@ -487,6 +517,12 @@ static void playback_task(void *arg) {
     for (;;) {
         if (xQueueReceive(s_queue, &msg, portMAX_DELAY) != pdTRUE) continue;
 
+        // Once shutdown has begun, drain the queue without acting on
+        // anything. The MSG_SHUTDOWN_GRACEFUL that flipped us into
+        // PB_SHUTTING_DOWN was processed *before* this check — see
+        // on_shutdown_graceful() — so the final state flush still runs.
+        if (s_state == PB_SHUTTING_DOWN) continue;
+
         switch (msg.kind) {
             case MSG_RFID_CARD_INSERTED:   on_card_inserted(&msg); break;
             case MSG_RFID_CARD_REMOVED:    on_card_removed();      break;
@@ -496,6 +532,7 @@ static void playback_task(void *arg) {
             case MSG_BTN_PREV_PRESSED:     on_prev_pressed();      break;
             case MSG_ENC_SHORT_PRESS:      on_play_pause_pressed(); break;
             case MSG_ENC_ROTATED:          adjust_volume(msg.payload.rotation.delta); break;
+            case MSG_SHUTDOWN_GRACEFUL:    on_shutdown_graceful(); break;
             default:                       break;
         }
     }
@@ -522,6 +559,7 @@ esp_err_t playback_start(void) {
     bus_subscribe(MSG_BTN_PREV_PRESSED,    s_queue);
     bus_subscribe(MSG_ENC_SHORT_PRESS,     s_queue);
     bus_subscribe(MSG_ENC_ROTATED,         s_queue);
+    bus_subscribe(MSG_SHUTDOWN_GRACEFUL,   s_queue);
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         playback_task, "playback_task", PLAYBACK_TASK_STACK, NULL,

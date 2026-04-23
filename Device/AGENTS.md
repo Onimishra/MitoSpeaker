@@ -100,8 +100,9 @@ Anything that's meaningless without this exact unit lives in NVS on internal fla
 |---|---|
 | Rotary encoder, turn | Volume up/down |
 | Rotary encoder, short press | Play / Pause toggle |
-| Rotary encoder, hold 5 s | **Graceful shutdown**: finish state-save, then assert power-manager KEY for 10 s, which triggers the power board's hard cut. |
-| Rotary encoder, hold 10 s | **Hard shutdown**: direct KEY signal to the power board. Firmware may still attempt a best-effort state flush in this window. |
+| Rotary encoder, hold 3 s | **Shutdown priming**: ring starts filling one LED at a time at half brightness; complete circle at the 5 s mark. Release before 5 s cancels. |
+| Rotary encoder, hold 5 s | **Graceful shutdown**: ring fades to black + debug LED solid on; firmware stops audio, flushes state + volume NVS, then asserts KEY for ~10 s to trigger the DFR1026's power-off. |
+| Rotary encoder, hold 10 s | **Hard shutdown**: handled entirely in hardware by the DFR1026's own long-press logic. No firmware involvement. |
 | Rotary encoder press (device off) | Power on (handled entirely by the power board). |
 | Next button | Skip to next track. |
 | Previous button | Within the first 5 s of the current track → previous track; after 5 s → restart the current track. |

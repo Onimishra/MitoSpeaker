@@ -39,8 +39,8 @@
 #define CONTROLS_TASK_CORE         1
 
 #define CHORD_HOLD_MS           5000
+#define ENC_LONG_3S_MS          3000
 #define ENC_LONG_5S_MS          5000
-#define ENC_LONG_10S_MS        10000
 
 // EC11 encoders emit a quadrature event per half-step; two half-steps make
 // one tactile detent. Accumulate raw events and emit one rotation per
@@ -54,8 +54,9 @@ static const char *TAG = "controls";
 typedef enum {
     CE_BTN_NEXT_DOWN,   CE_BTN_NEXT_UP,   CE_BTN_NEXT_CLICK,
     CE_BTN_PREV_DOWN,   CE_BTN_PREV_UP,   CE_BTN_PREV_CLICK,
+    CE_BTN_ENC_UP,
     CE_BTN_ENC_CLICK,
-    CE_BTN_ENC_LONG_5S, CE_BTN_ENC_LONG_10S,
+    CE_BTN_ENC_LONG_3S, CE_BTN_ENC_LONG_5S,
     CE_KNOB_LEFT,       CE_KNOB_RIGHT,
     CE_CHORD_TIMER,     // 5s software timer fired
 } ctrl_event_kind_t;
@@ -66,7 +67,8 @@ typedef struct { ctrl_event_kind_t kind; } ctrl_event_t;
 
 typedef enum {
     CTRL_NORMAL,
-    CTRL_LOCKED,
+    CTRL_LOCKED,     // web-management mode: only the chord exits
+    CTRL_SHUTDOWN,   // shutdown sequence in progress; drop ALL input until power cuts
 } ctrl_state_t;
 
 static QueueHandle_t     s_events_q;
@@ -84,12 +86,14 @@ static bool         s_prev_down     = false;
 static bool         s_next_down     = false;
 static bool         s_chord_emitted = false;  // one chord event per sim-hold
 static int8_t       s_knob_accum    = 0;      // half-step accumulator
+static bool         s_enc_priming   = false;  // in 3s-5s shutdown-priming window
 
 static const char *state_name(ctrl_state_t s) {
     switch (s) {
-        case CTRL_NORMAL: return "NORMAL";
-        case CTRL_LOCKED: return "LOCKED";
-        default:          return "?";
+        case CTRL_NORMAL:   return "NORMAL";
+        case CTRL_LOCKED:   return "LOCKED";
+        case CTRL_SHUTDOWN: return "SHUTDOWN";
+        default:            return "?";
     }
 }
 
@@ -115,9 +119,10 @@ static void cb_btn_next_click(void *a, void *d) { (void)a;(void)d; post(CE_BTN_N
 static void cb_btn_prev_down (void *a, void *d) { (void)a;(void)d; post(CE_BTN_PREV_DOWN ); }
 static void cb_btn_prev_up   (void *a, void *d) { (void)a;(void)d; post(CE_BTN_PREV_UP   ); }
 static void cb_btn_prev_click(void *a, void *d) { (void)a;(void)d; post(CE_BTN_PREV_CLICK); }
+static void cb_btn_enc_up    (void *a, void *d) { (void)a;(void)d; post(CE_BTN_ENC_UP    ); }
 static void cb_btn_enc_click (void *a, void *d) { (void)a;(void)d; post(CE_BTN_ENC_CLICK ); }
-static void cb_btn_enc_5s    (void *a, void *d) { (void)a;(void)d; post(CE_BTN_ENC_LONG_5S ); }
-static void cb_btn_enc_10s   (void *a, void *d) { (void)a;(void)d; post(CE_BTN_ENC_LONG_10S); }
+static void cb_btn_enc_3s    (void *a, void *d) { (void)a;(void)d; post(CE_BTN_ENC_LONG_3S); }
+static void cb_btn_enc_5s    (void *a, void *d) { (void)a;(void)d; post(CE_BTN_ENC_LONG_5S); }
 static void cb_knob_left     (void *a, void *d) { (void)a;(void)d; post(CE_KNOB_LEFT  ); }
 static void cb_knob_right    (void *a, void *d) { (void)a;(void)d; post(CE_KNOB_RIGHT ); }
 
@@ -153,9 +158,10 @@ static const char *event_name(ctrl_event_kind_t k) {
         case CE_BTN_PREV_DOWN:    return "PREV_DOWN";
         case CE_BTN_PREV_UP:      return "PREV_UP";
         case CE_BTN_PREV_CLICK:   return "PREV_CLICK";
+        case CE_BTN_ENC_UP:       return "ENC_UP";
         case CE_BTN_ENC_CLICK:    return "ENC_CLICK";
+        case CE_BTN_ENC_LONG_3S:  return "ENC_LONG_3S";
         case CE_BTN_ENC_LONG_5S:  return "ENC_LONG_5S";
-        case CE_BTN_ENC_LONG_10S: return "ENC_LONG_10S";
         case CE_KNOB_LEFT:        return "KNOB_LEFT";
         case CE_KNOB_RIGHT:       return "KNOB_RIGHT";
         case CE_CHORD_TIMER:      return "CHORD_TIMER";
@@ -164,6 +170,12 @@ static const char *event_name(ctrl_event_kind_t k) {
 }
 
 static void handle_hw_event(const ctrl_event_t *ev) {
+    // Once shutdown is in progress, every input is deliberately ignored so
+    // stray button mashes or encoder bumps can't affect audio/playback
+    // while state is being flushed and the DFR is asserting KEY. Suppress
+    // the event log too — the monitor output stays clean during shutdown.
+    if (s_state == CTRL_SHUTDOWN) return;
+
     ESP_LOGI(TAG, "ev=%s state=%s prev_down=%d next_down=%d",
              event_name(ev->kind), state_name(s_state),
              (int)s_prev_down, (int)s_next_down);
@@ -206,12 +218,26 @@ static void handle_hw_event(const ctrl_event_t *ev) {
             if (s_state == CTRL_NORMAL) publish_simple(MSG_ENC_SHORT_PRESS);
             break;
 
-        // --- encoder long-press: always on (graceful + emergency shutdown) ---
-        case CE_BTN_ENC_LONG_5S:
-            publish_simple(MSG_ENC_HELD_5S);
+        // --- encoder shutdown path: always on, ignores LOCKED so users can ---
+        // --- always power off. 3s enters the priming window, 5s commits    ---
+        // --- to shutdown. Release between 3s and 5s publishes a cancel.    ---
+        case CE_BTN_ENC_LONG_3S:
+            s_enc_priming = true;
+            publish_simple(MSG_ENC_HOLD_3S);
             break;
-        case CE_BTN_ENC_LONG_10S:
-            publish_simple(MSG_ENC_HELD_10S);
+        case CE_BTN_ENC_LONG_5S:
+            s_enc_priming = false;  // moved past priming into commit
+            publish_simple(MSG_ENC_HELD_5S);
+            // Lock inputs immediately; no waiting for MSG_SHUTDOWN_GRACEFUL
+            // to round-trip the bus. Any events already queued behind this
+            // one will be dropped at the top of handle_hw_event.
+            set_state(CTRL_SHUTDOWN);
+            break;
+        case CE_BTN_ENC_UP:
+            if (s_enc_priming) {
+                s_enc_priming = false;
+                publish_simple(MSG_ENC_HOLD_CANCELLED);
+            }
             break;
 
         // --- knob: accumulate half-steps, emit one click per detent ---
@@ -232,8 +258,20 @@ static void handle_hw_event(const ctrl_event_t *ev) {
 
 static void handle_bus_message(const msg_t *m) {
     switch (m->kind) {
-        case MSG_WEB_MODE_ENTERED: set_state(CTRL_LOCKED); break;
-        case MSG_WEB_MODE_EXITED:  set_state(CTRL_NORMAL); break;
+        case MSG_WEB_MODE_ENTERED:
+            // Don't downgrade SHUTDOWN to LOCKED — once shutting down, stay.
+            if (s_state != CTRL_SHUTDOWN) set_state(CTRL_LOCKED);
+            break;
+        case MSG_WEB_MODE_EXITED:
+            if (s_state != CTRL_SHUTDOWN) set_state(CTRL_NORMAL);
+            break;
+        case MSG_SHUTDOWN_GRACEFUL:
+            // Cover paths where shutdown is triggered by something other
+            // than our own 5s hold (e.g. a future low-battery or web-UI
+            // shutdown command). Redundant with the CE_BTN_ENC_LONG_5S
+            // self-transition but harmless since set_state is idempotent.
+            set_state(CTRL_SHUTDOWN);
+            break;
         default: /* ignore */ break;
     }
 }
@@ -284,11 +322,15 @@ static esp_err_t init_buttons(void) {
     iot_button_register_cb(s_btn_prev, BUTTON_PRESS_UP,     NULL, cb_btn_prev_up,    NULL);
     iot_button_register_cb(s_btn_prev, BUTTON_SINGLE_CLICK, NULL, cb_btn_prev_click, NULL);
 
+    iot_button_register_cb(s_btn_enc, BUTTON_PRESS_UP,     NULL, cb_btn_enc_up,    NULL);
     iot_button_register_cb(s_btn_enc, BUTTON_SINGLE_CLICK, NULL, cb_btn_enc_click, NULL);
-    button_event_args_t arg5  = { .long_press = { .press_time = ENC_LONG_5S_MS  } };
-    button_event_args_t arg10 = { .long_press = { .press_time = ENC_LONG_10S_MS } };
-    iot_button_register_cb(s_btn_enc, BUTTON_LONG_PRESS_START, &arg5,  cb_btn_enc_5s,  NULL);
-    iot_button_register_cb(s_btn_enc, BUTTON_LONG_PRESS_START, &arg10, cb_btn_enc_10s, NULL);
+    // Two long-press thresholds on the encoder: 3 s primes the shutdown
+    // animation, 5 s commits. 10 s is deliberately not registered — the
+    // DFR1026 handles the hard-cut in hardware if the user keeps holding.
+    button_event_args_t arg3 = { .long_press = { .press_time = ENC_LONG_3S_MS } };
+    button_event_args_t arg5 = { .long_press = { .press_time = ENC_LONG_5S_MS } };
+    iot_button_register_cb(s_btn_enc, BUTTON_LONG_PRESS_START, &arg3, cb_btn_enc_3s, NULL);
+    iot_button_register_cb(s_btn_enc, BUTTON_LONG_PRESS_START, &arg5, cb_btn_enc_5s, NULL);
 
     return ESP_OK;
 }
@@ -328,8 +370,9 @@ esp_err_t controls_start(void) {
     err = init_knob();
     if (err != ESP_OK) { ESP_LOGE(TAG, "knob init: %s",   esp_err_to_name(err)); return err; }
 
-    bus_subscribe(MSG_WEB_MODE_ENTERED, s_bus_q);
-    bus_subscribe(MSG_WEB_MODE_EXITED,  s_bus_q);
+    bus_subscribe(MSG_WEB_MODE_ENTERED,  s_bus_q);
+    bus_subscribe(MSG_WEB_MODE_EXITED,   s_bus_q);
+    bus_subscribe(MSG_SHUTDOWN_GRACEFUL, s_bus_q);
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         controls_task, "controls_task", CONTROLS_TASK_STACK, NULL,
