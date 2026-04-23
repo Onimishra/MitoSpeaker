@@ -223,7 +223,7 @@ static void handle_hw_event(const ctrl_event_t *ev) {
         // --- to shutdown. Release between 3s and 5s publishes a cancel.    ---
         case CE_BTN_ENC_LONG_3S:
             s_enc_priming = true;
-            publish_simple(MSG_ENC_HOLD_3S);
+            publish_simple(MSG_SHUTDOWN_PRIMING);
             break;
         case CE_BTN_ENC_LONG_5S:
             s_enc_priming = false;  // moved past priming into commit
@@ -236,7 +236,7 @@ static void handle_hw_event(const ctrl_event_t *ev) {
         case CE_BTN_ENC_UP:
             if (s_enc_priming) {
                 s_enc_priming = false;
-                publish_simple(MSG_ENC_HOLD_CANCELLED);
+                publish_simple(MSG_SHUTDOWN_PRIMING_CANCELLED);
             }
             break;
 

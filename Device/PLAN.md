@@ -156,26 +156,50 @@ Visual feedback per the full LED spec in AGENTS.md.
 
 ---
 
-## Phase 6 — Power management ✅ (blind-verified; final hardware test deferred to DFR1026 arrival)
+## Phase 6 — Power management ✅ (initial) + 🟡 Phase 6-redux (post-DFR discovery)
 
-Graceful shutdown sequence. User is coding blind (no DFR1026 wired yet) and will verify via log trace; hardware test deferred to when the DFR arrives. Revised scope after Phase 6 discussion:
+Initial pass was blind-implemented (no DFR yet). Hardware verification with the actual DFR1026 exposed two structural issues that forced a rethink:
 
-- ✅ 10 s hard shutdown is **not** a firmware concern — DFR1026 handles it entirely in hardware via its own KEY long-press logic. `MSG_ENC_HELD_10S` stays in the enum for stability but nothing subscribes; the controls actor no longer registers a 10 s callback.
-- ✅ `controls/` adds a 3 s encoder long-press threshold (`MSG_ENC_HOLD_3S`) and tracks a "priming" flag. Release between 3 s and 5 s publishes `MSG_ENC_HOLD_CANCELLED`. Both bypass the LOCKED (web-mode) substate so users can always power off.
-- ✅ `leds/` adds `RING_SHUTDOWN_PRIMING` (fills the ring one LED at a time at 50 % brightness over 2 s — at 5 s the ring is complete) and `RING_SHUTDOWN_FADE` (all 12 fade to black over 500 ms). Priority sits just below ERROR so shutdown visuals aren't preempted by volume/track. Debug LED goes solid dim-white on shutdown commit and stays until power cuts.
-- ✅ `power/` actor (new):
-  - Subscribes `MSG_ENC_HELD_5S`.
-  - Sequence: publish `MSG_SHUTDOWN_GRACEFUL` → publish `MSG_AUDIO_STOP` → 1.5 s settle → drive `PIN_POWER_KEY` (GPIO 47) low for 11 s → expected outcome is the DFR cutting power before the delay completes.
-- ✅ `playback/` subscribes `MSG_SHUTDOWN_GRACEFUL`: saves final `playback_state`, cancels the volume debounce timer, force-writes volume to NVS.
-- ✅ `pins.h` reserves `PIN_POWER_KEY = GPIO 47` (output, active-low assumed; flip one constant if real board polarity inverts).
-- ✅ `pins.h` reserves `PIN_BATTERY_ADC = GPIO 1` for a future voltage-divider based battery monitor (DFR doesn't expose battery voltage to the MCU; needs a 100 kΩ / 47 kΩ divider or similar from battery+ to stay under 3.3 V).
-- ✅ Blind verification on the bench (Apr 2026): 3 s priming fill, release-to-cancel, 5 s commit path all confirmed via log trace + ring/debug-LED behavior. Ring fades to black exactly once (single-latch fix), stays black through the full KEY-assert window; debug LED solid dim-white until power would cut.
-- ✅ Shutdown-sequence lockouts added: `controls/` enters `CTRL_SHUTDOWN` (drops every input), `playback/` enters `PB_SHUTTING_DOWN` (drops RFID + audio-feedback + button + encoder events). Without this lockout, yanking and reinserting a card mid-shutdown could start fresh playback. Storage's atomic-rename writes cover any mid-write power interruption without explicit FatFs unmount.
-- 🟡 Final hardware check deferred: KEY-polarity + actual power-cut behavior can only be confirmed once the DFR1026 + LiPo arrive. If the real board wires KEY active-high instead of active-low, flip `PIN_POWER_KEY_ACTIVE_LEVEL` / `..._RELEASED_LEVEL` in `power.c`.
+1. **KEY is invalid while charging.** Per datasheet and confirmed on bench: "the KEY function is invalid in charging mode". So our firmware `KEY low for 11 s` long-press emulation does nothing when USB-C is plugged in.
+2. **DFR auto-off on idle load.** Device draws below DFR's current threshold during idle / low-volume playback → DFR cuts the rail at ~35 s regardless of what firmware wants. Bench-confirmed: a short KEY press (or high-volume playback) resets the timer by ~30 s; we already run a 20 s keep-alive pulse to keep the DFR awake during normal operation.
 
-**Exit criterion (hardware verification):** holding the encoder 5 s cleanly shuts down — state + volume persisted, ring fades, debug LED solid, power cuts via DFR. Reboot after power-cut picks up at the same track/position.
+These are structural limits of the DFR — we can't rely on it to be the single source of truth for "powered on / off" state. Phase 6-redux reframes the product's power model around **ESP32 deep sleep as the authoritative "off" state**, with the DFR reduced to "rail on vs. rail off" mechanics that the firmware works with, not through.
 
-**Hardware needed:** DFR1026, LiPo battery, KEY line wired to GPIO 47. Optional: battery+ → voltage divider → GPIO 1 for level reading.
+### Phase 6 — Initial (original scope, landed) ✅
+- ✅ Encoder hold thresholds in `controls/` (3 s priming, 5 s commit, 10 s panic).
+- ✅ `leds/` shutdown-priming fill + shutdown-fade animations (priority just below ERROR).
+- ✅ Initial `power/` actor with `MSG_ENC_HELD_5S` → graceful flush → KEY long-press.
+- ✅ `playback/` flushes `playback_state` + volume on `MSG_SHUTDOWN_GRACEFUL`.
+- ✅ `pins.h`: `PIN_POWER_KEY=GPIO 47`, `PIN_BATTERY_ADC=GPIO 1` reserved.
+- ✅ Shutdown lockouts (`CTRL_SHUTDOWN`, `PB_SHUTTING_DOWN`) so mid-shutdown card swaps / encoder events don't kick off new activity.
+- ✅ Keep-alive task pulses KEY 100 ms every 20 s during normal operation so the DFR's idle auto-off doesn't fire (Apr 2026 bench: confirmed working on DFR hardware).
+- ✅ Hardware-verified Apr 2026 on real DFR: KEY polarity matches assumption (active-low = press). Graceful shutdown path runs end-to-end on battery when KEY is not gated by charging mode.
+
+### Phase 6-redux — Deep-sleep model 🟡 awaiting hardware verification
+
+Reshapes the shutdown / power-down story around ESP32-S3 deep sleep.
+
+- ✅ **6r-a: Deep sleep as "off".** `power/` shutdown path ends in `esp_deep_sleep_start()` with EXT0 wake on `PIN_ENC_BTN` (GPIO 17, RTC-capable). Cold boot and sleep-wake both run the full boot sequence — the user perspective is "was off, now on", no warm-boot special case. Log-reports `esp_sleep_get_wakeup_cause()` early in `power_start()` for triage.
+- ✅ **6r-a: KEY open-drain.** `PIN_POWER_KEY` is now `GPIO_MODE_OUTPUT_OD`. The encoder button is wired in parallel to both GPIO 17 and the DFR's KEY pad, so pressing the encoder on a dead-battery device grounds KEY → DFR enables output → ESP cold-boots. Open-drain is required so our GPIO driving HIGH doesn't short-circuit through the button to GND on press.
+- ✅ **6r-a: Encoder-release guard.** `enter_deep_sleep_with_encoder_wake()` polls GPIO 17 until released (or 10 s cap) before arming EXT0, else the level-triggered wake would fire immediately. RTC-domain pull-up configured on PIN_ENC_BTN so the pin is reliably high during sleep.
+- ✅ **6r-c: Message rename.** `MSG_ENC_HOLD_3S → MSG_SHUTDOWN_PRIMING`, `MSG_ENC_HOLD_CANCELLED → MSG_SHUTDOWN_PRIMING_CANCELLED`. Accurate naming for the new world where both encoder-hold and idle-timeout emit the same priming warning. New `MSG_IDLE_TIMEOUT` equivalent to `MSG_ENC_HELD_5S` for the graceful-shutdown handler.
+- ✅ **6r-c: Panic 10 s reset.** `controls/` already publishes `MSG_ENC_HELD_10S`; `power/` now subscribes + calls `esp_restart()`. Plus a dedicated high-priority watchdog task in `power/` polling GPIO 17 directly every 50 ms — if the button is held low ≥10 s regardless of bus state, `esp_restart()` fires independently. Two layers: message bus for the normal case, hardware-poll for "bus / controls wedged" scenarios. True scheduler lock-up is outside reach (no external hardware watchdog).
+- ✅ **6r-b: Idle watchdog** (`src/idle/`). Lenient: playback progress, button presses, encoder rotation / click, card insert / remove all reset the timer. Threshold NVS-backed (`mito` namespace, key `idle_sec`), default 300 s. At (threshold − 2 s) publishes `MSG_SHUTDOWN_PRIMING` so the ring fills as a warning; activity during that 2 s cancels; at threshold publishes `MSG_IDLE_TIMEOUT` which power/ converts to the standard graceful-shutdown path. Disabled entirely during web mode (`MSG_WEB_MODE_ENTERED` suspends; `MSG_WEB_MODE_EXITED` resumes with a fresh window).
+- ⬜ Hardware: verify each of the six paths end-to-end:
+  1. 5 s encoder hold → graceful flush + deep sleep; encoder press wakes; cold-boot resumes from last track.
+  2. 10 s encoder hold → immediate reset; cold-boot as usual.
+  3. 5 min of no activity → ring fills at 4 min 58 s, shutdown at 5 min.
+  4. Activity during priming window → ring clears, countdown restarts.
+  5. Web mode entry → timer suspended; sitting in web mode for >5 min does NOT trigger shutdown.
+  6. On battery: deep sleep → DFR auto-off 35 s later → true hard off. Encoder press grounds KEY → DFR enables → cold boot.
+
+### Phase 6 follow-ups / open TODO
+- Peripheral power-gating via a MOSFET to the amp / SD / RFID rail. Today deep sleep puts the ESP at ~8 µA but the other chips may still draw; proper gating drops whole-system to <100 µA. Production-build concern; bench is fine at current numbers.
+- Battery-level readback via voltage divider on `PIN_BATTERY_ADC` once the divider is physically added. Publishes a `MSG_BATTERY_LEVEL` that leds/ can react to.
+
+**Exit criterion (phase 6-redux):** all six hardware checks above pass. DFR auto-off then becomes a behaviour to design around (and it already is, via the keep-alive pulse during awake operation).
+
+**Hardware needed:** DFR1026 + LiPo (have). Encoder SW pin wired to BOTH GPIO 17 and DFR KEY pad in parallel (one extra wire vs. the existing build).
 
 ---
 

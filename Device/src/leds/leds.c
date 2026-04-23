@@ -286,8 +286,9 @@ static void advance_phase_if_due(void) {
     }
 
     // Priming stays lit while the user holds. It never auto-advances from
-    // its HOLD — we either transition to SHUTDOWN_FADE (on MSG_ENC_HELD_5S)
-    // or back to OFF (on MSG_ENC_HOLD_CANCELLED). No time-based exit.
+    // its HOLD — we either transition to SHUTDOWN_FADE (on MSG_ENC_HELD_5S
+    // or MSG_IDLE_TIMEOUT) or back to OFF (on MSG_SHUTDOWN_PRIMING_CANCELLED).
+    // No time-based exit.
     if (s_ring_state == RING_SHUTDOWN_PRIMING) return;
 
     // Once the shutdown fade has finished, stay put indefinitely. Without
@@ -622,13 +623,14 @@ static void on_msg(const msg_t *m) {
         case MSG_SYSTEM_READY:
             handle_system_ready();
             break;
-        case MSG_ENC_HOLD_3S:
+        case MSG_SHUTDOWN_PRIMING:
             handle_shutdown_priming();
             break;
-        case MSG_ENC_HOLD_CANCELLED:
+        case MSG_SHUTDOWN_PRIMING_CANCELLED:
             handle_shutdown_cancel();
             break;
         case MSG_ENC_HELD_5S:
+        case MSG_IDLE_TIMEOUT:
             handle_shutdown_active();
             break;
         default:
@@ -716,11 +718,15 @@ esp_err_t leds_start(void) {
     bus_subscribe(MSG_LED_ERROR,               s_queue);
     bus_subscribe(MSG_LED_SET_MAX_BRIGHTNESS,  s_queue);
     bus_subscribe(MSG_SYSTEM_READY,            s_queue);
-    // Shutdown UX: ring reacts directly to encoder-hold events so the
-    // user gets visual feedback regardless of whether power/ is alive.
-    bus_subscribe(MSG_ENC_HOLD_3S,             s_queue);
-    bus_subscribe(MSG_ENC_HOLD_CANCELLED,      s_queue);
-    bus_subscribe(MSG_ENC_HELD_5S,             s_queue);
+    // Shutdown UX: ring reacts directly to the priming/commit signals
+    // so the user gets visual feedback regardless of whether power/ is
+    // still responsive. Priming can come from either the encoder hold
+    // (controls/) or the idle watchdog (idle/); the ring doesn't care
+    // which.
+    bus_subscribe(MSG_SHUTDOWN_PRIMING,            s_queue);
+    bus_subscribe(MSG_SHUTDOWN_PRIMING_CANCELLED,  s_queue);
+    bus_subscribe(MSG_ENC_HELD_5S,                 s_queue);
+    bus_subscribe(MSG_IDLE_TIMEOUT,                s_queue);
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         leds_task, "leds_task", LEDS_TASK_STACK, NULL,

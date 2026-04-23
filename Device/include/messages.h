@@ -33,10 +33,10 @@ typedef enum {
     MSG_BTN_PREV_PRESSED,
     MSG_ENC_ROTATED,
     MSG_ENC_SHORT_PRESS,
-    MSG_ENC_HOLD_3S,         // encoder held past 3 s — leds start the shutdown-priming fill
-    MSG_ENC_HOLD_CANCELLED,  // encoder released between 3 s and 5 s — priming aborts
-    MSG_ENC_HELD_5S,         // encoder held past 5 s — graceful shutdown trigger
-    MSG_ENC_HELD_10S,        // kept for enum stability; firmware doesn't subscribe (DFR handles 10 s hardware-side)
+    MSG_SHUTDOWN_PRIMING,           // "a shutdown is about to happen" — leds fill the ring as a warning
+    MSG_SHUTDOWN_PRIMING_CANCELLED, // priming aborted (e.g. encoder released before the 5 s commit)
+    MSG_ENC_HELD_5S,                // encoder held past 5 s — graceful shutdown trigger
+    MSG_ENC_HELD_10S,               // encoder held past 10 s — panic reset (power/ calls esp_restart)
     MSG_CHORD_HELD_5S,
 
     // ---- rfid (produces) ----
@@ -57,6 +57,7 @@ typedef enum {
     MSG_WEB_MODE_EXITED,
     MSG_SHUTDOWN_GRACEFUL,
     MSG_SYSTEM_READY,        // published by main.c after every actor has started; triggers the debug-LED green burst
+    MSG_IDLE_TIMEOUT,        // published by idle/ at 5-min-no-activity — triggers graceful shutdown (equivalent to MSG_ENC_HELD_5S)
 
     // ---- storage ----
     MSG_STATE_SAVE_REQUEST,

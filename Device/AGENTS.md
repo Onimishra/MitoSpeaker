@@ -106,14 +106,27 @@ Anything that's meaningless without this exact unit lives in NVS on internal fla
 | Rotary encoder, turn | Volume up/down |
 | Rotary encoder, short press | Play / Pause toggle |
 | Rotary encoder, hold 3 s | **Shutdown priming**: ring starts filling one LED at a time at half brightness; complete circle at the 5 s mark. Release before 5 s cancels. |
-| Rotary encoder, hold 5 s | **Graceful shutdown**: ring fades to black + debug LED solid on; firmware stops audio, flushes state + volume NVS, then asserts KEY for ~10 s to trigger the DFR1026's power-off. |
-| Rotary encoder, hold 10 s | **Hard shutdown**: handled entirely in hardware by the DFR1026's own long-press logic. No firmware involvement. |
-| Rotary encoder press (device off) | Power on (handled entirely by the power board). |
+| Rotary encoder, hold 5 s | **Graceful shutdown**: ring fades to black; firmware flushes state + volume NVS, stops audio, then enters ESP32 deep sleep with encoder EXT0 wake. |
+| Rotary encoder, hold 10 s | **Panic reset**: `esp_restart()`. Meant for "did you try turning it off and on again" moments when the firmware is unresponsive. A dedicated high-priority watchdog task polls the button directly so a wedged message bus can't prevent the reset. |
+| Rotary encoder press (device in deep sleep OR fully off) | Wake / power on. See "Power model" below. |
+| 5 minutes of no user activity | **Idle shutdown**: same graceful path as the 5 s encoder hold, with a 2 s ring-fill warning immediately before. Threshold is configurable (NVS; Phase 7c will expose a web-UI control). Suspended entirely while in web-management mode. |
 | Next button | Skip to next track. |
 | Previous button | Within the first 5 s of the current track → previous track; after 5 s → restart the current track. |
 | Prev + Next held together (5 s) | Enter web-management mode (stop playback, lock all controls, start AP + HTTP server). Same chord held again (or a button in the web UI) exits the mode. |
 
-The hard-shutdown and power-on behaviors are implemented in the DFR1026-style power board's KEY logic. Firmware's job is only to cooperate: finish persistence before signaling, and accept that a hard cut may happen under it.
+### Power model
+
+Deep sleep is the firmware's "off" state; the DFR1026 is treated as a rail controller, not as the authoritative power-state owner. Three reasons:
+
+1. The DFR's KEY input is ignored while charging — we can't use it to power down reliably when USB-C is connected.
+2. The DFR auto-cuts the rail at ~35 s if load falls below its detection threshold (normal idle does). Firmware pulses KEY every 20 s during awake operation to keep the DFR alive; once we enter deep sleep we deliberately stop, and accept the auto-cut.
+3. Encoder wake needs the ESP still to have power, which deep sleep provides cheaply (~8 µA) on line-power; on battery, after ~35 s the DFR cuts and only the DFR button (or the encoder, wired in parallel to KEY) boots it.
+
+Consequence:
+- **Graceful shutdown** (5 s hold, or 5 min idle) → deep sleep with encoder EXT0 wake.
+- **On battery**, the DFR's auto-cut triggers within ~35 s after we enter sleep → true hard-off; pressing the encoder grounds KEY → DFR enables output → ESP cold-boots.
+- **On line power**, the rail stays up; encoder press wakes the ESP directly (still a cold boot; deep-sleep wake is a reset on ESP32-S3).
+- **Panic reset** (10 s hold) → `esp_restart()`, system reboots immediately. Doesn't enter sleep, doesn't flush state. Rescue path only.
 
 ## LED Ring Behaviors
 
@@ -209,7 +222,8 @@ Tools: WebFetch for specific doc pages, WebSearch for current URLs and issue dis
 - `rfid/` — RC522 UID read + normalization, insertion/removal events.
 - `controls/` — debounced buttons and rotary encoder, long-press state machine.
 - `leds/` — LED ring driver and precedence-aware animation scheduler.
-- `power/` — rotary long-press handling, graceful shutdown, power-board KEY signaling.
+- `power/` — graceful shutdown + deep-sleep entry, DFR KEY keep-alive pulse, panic-reset watchdog.
+- `idle/` — 5-min-no-activity watchdog; publishes shutdown-priming + timeout; suspended during web mode.
 - `webui/` — captive AP, HTTP server, static UI assets, JSON API for files/playlists/cards.
 - `usbmsc/` — USB mass-storage mode (deferred).
 

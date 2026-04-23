@@ -4,6 +4,7 @@
 #include "audio.h"
 #include "bus.h"
 #include "controls.h"
+#include "idle.h"
 #include "leds.h"
 #include "messages.h"
 #include "playback.h"
@@ -152,6 +153,13 @@ void app_main(void) {
     esp_err_t webui_err = webui_start();
     if (webui_err != ESP_OK) {
         ESP_LOGE(TAG, "webui_start failed: %s", esp_err_to_name(webui_err));
+    }
+
+    // idle watchdog last so every activity publisher is already live
+    // by the time it subscribes.
+    esp_err_t idle_err = idle_start();
+    if (idle_err != ESP_OK) {
+        ESP_LOGE(TAG, "idle_start failed: %s", esp_err_to_name(idle_err));
     }
 
     // Announce that every actor has been kicked off. The leds actor uses
