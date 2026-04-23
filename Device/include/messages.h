@@ -24,6 +24,8 @@ typedef enum {
     MSG_LED_TRACK_SHOW,
     MSG_LED_WEB_MODE_PULSE,
     MSG_LED_CLEAR,
+    MSG_LED_BOOT_PREVIEW,   // volume display with fade-in; sent once at startup
+    MSG_LED_ERROR,          // red pattern; latches until power-cycle
 
     // ---- controls (produces) ----
     MSG_BTN_NEXT_PRESSED,
@@ -79,5 +81,8 @@ typedef struct {
 
         // storage
         struct { uint16_t collection_id; }                  save;
+
+        // leds (error code 1..12, displayed as N red LEDs on the ring)
+        struct { uint8_t code; }                            error;
     } payload;
 } msg_t;

@@ -10,10 +10,16 @@
 //   - UART0 console (43, 44) reserved
 #pragma once
 
-// -------- LED ring (WS2812, RMT-driven) --------
-// GPIO 48 = DevKitC-1's on-board WS2812. Final ring on the enclosure will
-// move to a different pin; update here when wiring is decided.
-#define PIN_LEDS                 48
+// -------- LEDs (WS2812, RMT-driven) --------
+// Two separate WS2812 strands, each on its own RMT channel.
+//   - PIN_LEDS_DEBUG: DevKitC-1's on-board single WS2812. Used as a dev
+//     heartbeat / error mirror; not user-facing.
+//   - PIN_LEDS_RING: external 12-LED ring behind a diffuser, user-facing
+//     (volume, track identity, web pulse, errors, boot preview).
+#define PIN_LEDS_DEBUG           48
+#define LEDS_DEBUG_COUNT          1
+#define PIN_LEDS_RING            38
+#define LEDS_RING_COUNT          12
 
 // -------- SD card (SPI2 / HSPI) --------
 #define PIN_SD_CS                10

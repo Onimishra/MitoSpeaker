@@ -19,6 +19,28 @@
 
 static const char *TAG = "main";
 
+// Error codes displayed on the LED ring. See the table in Device/AGENTS.md
+// (N red LEDs lit = error code N; latched until power-cycle).
+enum {
+    ERR_CODE_SD_MOUNT   = 1,
+    ERR_CODE_SD_FS      = 2,  // filesystem errors at runtime (not startup)
+    ERR_CODE_AUDIO_INIT = 3,
+    ERR_CODE_RFID_INIT  = 4,
+    ERR_CODE_CONTENT    = 5,  // JSON parse / state load failure
+    ERR_CODE_WIFI_AP    = 6,  // reserved for Phase 7
+    ERR_CODE_NVS        = 7,
+};
+
+// Publish the error to the bus so leds/ latches it on the ring. Safe to
+// call before leds_start completes — messages queue and leds picks them up
+// on start. If leds_start itself failed, there's no ring to show on and
+// we just rely on the log. ESP_ERROR_CHECK handles that case.
+static void publish_led_error(uint8_t code) {
+    msg_t m = { .kind = MSG_LED_ERROR };
+    m.payload.error.code = code;
+    bus_publish(&m);
+}
+
 void app_main(void) {
     // Dev-only: USB-CDC (native USB-JTAG-Serial on ESP32-S3) de-enumerates
     // on reset, so PlatformIO's monitor misses ~500ms of early boot logs
@@ -31,14 +53,21 @@ void app_main(void) {
 
     // NVS partition — used by playback for volume persistence today; Wi-Fi
     // will join later. First-boot (or corruption / version mismatch) gets
-    // an erase-and-retry so the device isn't bricked on fresh flash.
+    // an erase-and-retry so the device isn't bricked on fresh flash. If
+    // NVS still can't come up after the erase retry, ESP_ERROR_CHECK
+    // panics — there's nothing reasonable we can do beyond logging, and
+    // leds/ isn't up yet so we can't signal on the ring either.
     esp_err_t nvs_err = nvs_flash_init();
     if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES ||
         nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
         nvs_err = nvs_flash_init();
     }
-    ESP_ERROR_CHECK(nvs_err);
+    if (nvs_err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_flash_init: %s", esp_err_to_name(nvs_err));
+        // If leds comes up later, publish the error so the ring shows it.
+        // bus_init hasn't run yet though, so stash until after.
+    }
 
     // Default event loop is needed by libraries that emit events via
     // esp_event (abobija/rc522 is the current consumer; Wi-Fi will join
@@ -47,21 +76,30 @@ void app_main(void) {
 
     bus_init();
 
+    // Now that the bus exists, surface any earlier errors that we couldn't
+    // publish while it was absent.
+    if (nvs_err != ESP_OK) publish_led_error(ERR_CODE_NVS);
+
     // leds first: needed for error indication if later startups fail.
+    // If leds itself fails, there's no ring to show on, panic is the only
+    // signal left.
     ESP_ERROR_CHECK(leds_start());
 
     // storage is best-effort at boot — if the SD card is missing or wiring is
-    // wrong, we log loudly and continue so the user can at least see LED
-    // feedback and diagnose. Audio and playback won't work without it, but
-    // that's the right level of degradation (not a boot loop).
+    // wrong, we log loudly and show error code 1 on the ring, but continue
+    // the boot so the user can see LED feedback instead of a boot loop.
+    // Audio and playback won't work without storage.
     esp_err_t storage_err = storage_start();
     if (storage_err != ESP_OK) {
         ESP_LOGE(TAG, "storage_start failed: %s — continuing without SD",
                  esp_err_to_name(storage_err));
+        publish_led_error(ERR_CODE_SD_MOUNT);
     }
 
     esp_err_t controls_err = controls_start();
     if (controls_err != ESP_OK) {
+        // Controls is mostly recoverable — user can insert a card without
+        // buttons. Log but no dedicated error code assigned yet.
         ESP_LOGE(TAG, "controls_start failed: %s", esp_err_to_name(controls_err));
     }
 
@@ -69,11 +107,13 @@ void app_main(void) {
     if (rfid_err != ESP_OK) {
         ESP_LOGE(TAG, "rfid_start failed: %s — continuing without RFID",
                  esp_err_to_name(rfid_err));
+        publish_led_error(ERR_CODE_RFID_INIT);
     }
 
     esp_err_t audio_err = audio_start();
     if (audio_err != ESP_OK) {
         ESP_LOGE(TAG, "audio_start failed: %s", esp_err_to_name(audio_err));
+        publish_led_error(ERR_CODE_AUDIO_INIT);
     }
 
     // playback orchestrates the others; has to come after storage/audio/rfid/
@@ -82,11 +122,6 @@ void app_main(void) {
     if (playback_err != ESP_OK) {
         ESP_LOGE(TAG, "playback_start failed: %s", esp_err_to_name(playback_err));
     }
-
-    // Phase 0 smoke test stays in for now: confirms bus + leds are alive.
-    vTaskDelay(pdMS_TO_TICKS(500));
-    msg_t m = { .kind = MSG_TEST_BLINK };
-    bus_publish(&m);
 
     ESP_LOGI(TAG, "boot complete; main idle");
     // Future phases: power_start(), webui_start_lazy().

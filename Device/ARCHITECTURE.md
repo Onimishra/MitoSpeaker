@@ -84,6 +84,18 @@ Internally: a static table `subscribers[NUM_MSG_KINDS]` where each cell is a sho
 
 This is ~50 LOC. Deliberately minimal — no topic hierarchy, no wildcarding, no priorities on events themselves (priorities come from task priority).
 
+### Audio decoder and seek
+
+The `audio/` actor's job from the outside is: "play this file path from this position". Inside, it uses a format-specific decoder and a format-specific probe for time-to-byte seek. Today that's MP3 (via `chmorgan/esp-libhelix-mp3`) with CBR-approximation seek and ID3v2 skip. When we add AAC / FLAC / Opus (later phase), the plan is to swap the decoder core to `espressif/esp_audio_codec` (which covers all the formats we care about) and keep extending our own probe-and-seek logic per format:
+
+- MP3 CBR → bitrate × target_ms byte offset (current).
+- MP3 VBR → XING / VBRI seek-table parse when we care about precision.
+- AAC ADTS → same pattern as MP3.
+- AAC/M4A → MP4 sample-table lookup (`stts` atom).
+- FLAC → native seek table.
+
+There is no off-the-shelf library that unifies time-based seek across these formats on ESP-IDF. `esp_audio_codec` explicitly states streaming-only (no seek). `esp_audio_simple_player` and ESP-ADF both offer more but pull in framework-scale dependencies that don't fit our actor model. So the operating principle is: **one stable public contract (`audio_play(path, start_ms)`), format-specific internals, added incrementally as formats are added**.
+
 ### Real-time audio pipeline
 
 Audio is the only subsystem where message-passing adds unacceptable latency. It stays as a dedicated two-task pipeline with a `StreamBuffer` between (pattern validated in the speaker bring-up):

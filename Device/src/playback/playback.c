@@ -126,6 +126,21 @@ static void publish_volume(void) {
     bus_publish(&m);
 }
 
+// Tell leds/ to flash the volume bar for 3 s. Separate from publish_volume()
+// so e.g. the first boot-time volume push doesn't fire this (boot uses the
+// dedicated MSG_LED_BOOT_PREVIEW with a fade-in).
+static void publish_led_volume(void) {
+    msg_t m = { .kind = MSG_LED_VOLUME_SHOW };
+    m.payload.volume.level = (uint8_t)s_volume_percent;
+    bus_publish(&m);
+}
+
+static void publish_led_track(uint16_t track_index) {
+    msg_t m = { .kind = MSG_LED_TRACK_SHOW };
+    m.payload.track.track_index = track_index;
+    bus_publish(&m);
+}
+
 // Apply N encoder detents, one at a time, so the small/large step boundary
 // behaves correctly on a single rotation that crosses it.
 static void adjust_volume(int detents) {
@@ -149,6 +164,7 @@ static void adjust_volume(int detents) {
 
     ESP_LOGI(TAG, "volume %d%%", s_volume_percent);
     publish_volume();
+    publish_led_volume();  // flash the bar on the ring
 
     // Schedule a debounced NVS write (reset the timer on every change).
     s_volume_nvs_dirty = true;
@@ -217,6 +233,10 @@ static bool play_track(uint16_t index, uint32_t start_ms) {
 
     // Persistence trigger: play event.
     content_set_playback_state(s_playlist_id, index, start_ms);
+
+    // Tell leds/ to briefly show which track this is. Flashes the
+    // track-identity pattern on the ring (track-palette color, N LEDs lit).
+    publish_led_track(index);
 
     set_state(PB_PLAYING);
     return true;
@@ -453,6 +473,15 @@ static void playback_task(void *arg) {
     // Push the persisted volume to audio so it starts at the right level
     // once someone plays something.
     publish_volume();
+
+    // Fire the boot volume preview. leds/ fades it in, holds 3 s, fades
+    // out — so the user sees "ah, this is how loud it'll be" before any
+    // playback starts. Preempted by anything higher priority (errors, etc.).
+    {
+        msg_t m = { .kind = MSG_LED_BOOT_PREVIEW };
+        m.payload.volume.level = (uint8_t)s_volume_percent;
+        bus_publish(&m);
+    }
 
     msg_t msg;
     for (;;) {

@@ -111,12 +111,52 @@ The hard-shutdown and power-on behaviors are implemented in the DFR1026-style po
 
 ## LED Ring Behaviors
 
-- **Volume indicator** — when the rotary encoder is turned, the ring fills proportionally to the current volume. Fades out after **5 s of no further change**.
-- **Track identity indicator** — on track change, a pattern derived from the track's **position in the playlist** lights up briefly so pre-readers can recognize which track is playing. Fades out after 5 s.
-  - **v1 scheme** (simple, refactorable): track index N maps to "N LEDs lit on the ring." When the track count exceeds the ring size (i.e. we wrap), the fill colour advances to the next palette entry. So tracks 1..R are color A, tracks R+1..2R are color B, and so on (R = number of LEDs on the ring).
-  - Keep the derivation isolated behind a single function (e.g. `led_pattern_for_track(index)` returning an array of `(led, color)` pairs) so the scheme can be replaced later without touching animation/precedence code.
-- **Precedence** — if volume and track indicator are active concurrently, or if volume activates while track indicator is displaying, **volume wins** and the track indicator is aborted immediately.
-- **Web-management mode** — ring pulses blue while the AP is up. Overrides both volume and track-identity animations for the duration.
+Two WS2812 strands owned by `leds/`:
+- **Ring** (12 LEDs behind a diffuser, user-facing): all the animations below.
+- **Debug** (1 on-board WS2812): low-brightness heartbeat while alive; mirrors the error state as solid red.
+
+### Ring animation priority (highest → lowest)
+Higher-priority animations preempt lower ones immediately. Lower-priority messages that arrive during a higher-priority animation are **dropped**, not queued — rationale: the user changed something (volume, track) but the ring is busy with something they care about more (error, web mode); missing the visual feedback for the lower-priority change is acceptable, the underlying state still changes.
+
+1. **Error display** — solid red, `N` LEDs lit for error code `N`. **Latches** until power-cycle (re-flashing or pressing reset).
+2. **Web-mode pulse** — all 12 LEDs breathing blue, ~2 s period. Runs for the duration of web mode.
+3. **Volume indicator** — warm yellow-orange (≈`#FFB41E`). Pops up immediately on encoder rotation, holds 3 s, fades out over ~500 ms.
+4. **Track-identity indicator** — coloured LEDs by track position (scheme below). Shows on track change, holds 5 s, fades out.
+5. **Boot volume preview** — same look as the volume indicator but **fades in** instead of popping. Fires once at startup. Yields to anything above.
+
+### Volume indicator — 24-position mapping
+12 physical LEDs × 2 brightness levels per LED = 24 perceptual positions through the diffuser. Position `p = ⌈volume × 24 / 100⌉` (ceiling division, so any non-zero volume shows at least a half-lit LED — critical for the 1 %-step kid-quiet range). `full_leds = p / 2`; if `p` is odd, LED `full_leds` is lit at 50 % brightness to simulate the half-step.
+
+### Track-identity palette (v1)
+4 colours, cycling every time the track index wraps the 12-LED ring. Track index `i` (zero-based):
+- `lit_count = (i mod 12) + 1`
+- `colour = palette[(i / 12) mod 4]`
+
+Palette chosen to be distinct through a diffuser:
+1. Green `#00FF00`
+2. Blue `#003CFF`
+3. Purple `#B400FF`
+4. Bright yellow `#FFFF00` (distinct from the warm yellow-orange used for volume)
+
+Logic is isolated in one function (`led_pattern_for_track(index)`) so the scheme can be replaced later without touching animation/precedence code.
+
+### Error codes
+Displayed as `N` red LEDs on the ring. Codes:
+
+| Code | LEDs | Meaning |
+|---|---|---|
+| 1 | 1 red | SD card not present / mount failed |
+| 2 | 2 red | SD card filesystem error (read/write failure during operation) |
+| 3 | 3 red | I2S / MAX98357A init failed |
+| 4 | 4 red | RC522 / RFID init failed |
+| 5 | 5 red | Content state load failure (JSON files unparseable on boot) |
+| 6 | 6 red | Wi-Fi / AP init failed (reserved for Phase 7) |
+| 7 | 7 red | NVS init failed |
+
+Codes 8–12 reserved for future use. Once latched, the device stays in the error display until power-cycle.
+
+### Debug LED (on-board, GPIO 48)
+Low-brightness dim-white heartbeat (100 ms on, 900 ms off) while running. Switches to solid red when the ring is in error state, so the error is visible even if the external ring cable isn't connected / is faulty.
 
 ## Architecture
 

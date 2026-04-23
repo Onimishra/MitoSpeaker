@@ -129,16 +129,28 @@ The product starts working here. Insert card → music plays.
 
 ---
 
-## Phase 5 — LED feedback ⬜
+## Phase 5 — LED feedback 🟡 awaiting hardware verification
 
-Add the visual feedback spec from AGENTS.md.
+Visual feedback per the full LED spec in AGENTS.md.
 
-- ⬜ Volume indicator: ring fills proportionally during rotary rotation; 5 s fade after last change.
-- ⬜ Track identity indicator: `led_pattern_for_track(index)` returning `(led, color)` pairs; v1 = N LEDs lit with palette rotating per ring wrap. Keep derivation behind a single function (refactor later).
-- ⬜ Precedence arbiter in `leds/`: volume preempts track indicator. Web mode overrides both.
-- ⬜ Decide the v1 palette (6–8 colors, chosen to look distinct at low WS2812 brightness).
+- ✅ Two WS2812 strands on separate RMT channels: debug (on-board GPIO 48) and user-facing ring (external 12-LED on GPIO 38). User ring confirmed as AZ-Delivery AZ217 (WS2812B, 12 LEDs, 5 V, GRB).
+- ✅ Ring state machine with 5 animation states + latched error overlay. Explicit priority ladder (error > web > volume > track > boot) enforced by `try_enter()`; higher preempts lower, lower is dropped during higher.
+- ✅ Fade engine with FADE_IN / HOLD / FADE_OUT phases, 33 Hz tick.
+- ✅ Volume indicator: warm yellow-orange, ceil-mapped to 24 perceptual positions (12 LEDs × 2 brightness levels), any non-zero volume shows ≥ half-lit LED. 3 s hold + 500 ms fade-out.
+- ✅ Track indicator: 4-color palette (green / blue / purple / bright yellow), `(idx % 12) + 1` LEDs lit, palette advances every 12 tracks. Isolated in `led_pattern_for_track()` for later redesign.
+- ✅ Boot volume preview: volume bar with 500 ms fade-in. Fired once from `playback_start` after NVS volume load. Lowest priority — anything higher (including volume change during the preview) preempts.
+- ✅ Error display: `N` solid-red LEDs for code `N`, latches until power-cycle. Debug LED mirrors as solid red (error visible even if ring cable is loose).
+- ✅ Debug heartbeat: 1 Hz dim-white blink on the on-board LED when running.
+- ✅ Web-mode breathing blue pulse (2 s period). Subscriber wired; publisher is Phase 7.
+- ✅ Error publishes wired from `main.c` startup: NVS, SD mount, audio init, RFID init → codes 7 / 1 / 3 / 4.
+- 🟡 Hardware verification: wire the ring, flash, observe boot preview → rotate → card insert → remove SD + reboot for error code.
 
-**Exit criterion:** observable behavior matches AGENTS.md spec. Precedence rules correct in all transitions.
+**Exit criterion:** all five animations visible and priority-correct on hardware; errors latch solid red; debug heartbeat visible.
+
+**Hardware needed:** 12-LED WS2812B ring. Wiring:
+- `VCC` → 5 V (VBUS from DevKitC, or the phone-charger rail)
+- `GND` → shared GND (bond to DevKitC GND near the 5 V pin)
+- `DIN` → GPIO 38
 
 ---
 
@@ -248,3 +260,5 @@ These don't block any phase but should be resolved by the end of the correspondi
 - *(Apr 2026)* — Phase 2b: file indexer. Recursive `.mp3` scan of `/sdcard/music/`, depth-capped, case-insensitive extension match. Reconciles with in-RAM `tracks.json`, preserves any cached metadata on surviving entries, saves only if something changed. Synchronous on boot; exit path usable for the web UI / USB-MSC re-index triggers later.
 - *(Apr 2026)* — Phase 3: audio pipeline live. Single-task fread → Helix MP3 → I2S writes cleanly at typical MP3 bitrates; pause/resume/stop/volume all clean. DMA-loop-on-pause gotcha resolved by disabling I2S channel on non-PLAYING states (MAX98357A auto-silences after ~17 ms without LRC). One unresolved low-level crackle logged to the speaker-bringup memory for a later audio-quality pass; doesn't block MVP.
 - *(Apr 2026)* — Phase 4: playback orchestrator live, **MVP reached**. Card → playlist → audio, with full state machine (IDLE/PLAYING/PAUSED/TRACK_BOUNDARY/END_OF_PLAYLIST), resume_mode + auto_advance honored, prev/next semantics per AGENTS.md, volume with 1 %/5 % direction-aware stepping, NVS-persisted with 5 s debounce. Phase 3 dev hooks retired from `audio/` and `storage/`. Two new dev seeds (SelfTest auto-track-population, unknown-card auto-bind) temporarily in place until web UI. Along the way: fixed a type-pun bug in `content.c` (uint16_t capacity vs size_t* cast clobbered `playlist_config_t`; replaced with a bridge variable), bumped `CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH` to 4096 (NVS writes from the timer callback overflowed the default 2048), and cleaned up I2S enable/disable transitions with `i2s_channel_preload_data` on enable + full DMA-flush-then-wait on disable. Open crackle hypothesis updated from truncation to power-rail coupling.
+- *(Apr 2026)* — Phase 4 polish: tri-state `resume_mode` (PLAYLIST_START / TRACK_START / POSITION), CBR-approximation MP3 seek with ID3v2 skip, end-of-playlist cursor wrap. Confirmed the Phase 3 crackle was shared-power-rail coupling (phone-charger A/B); DFR1026 in final build will solve it.
+- *(Apr 2026)* — Phase 5: LED feedback actor. Two WS2812 strands (debug + user-facing ring on GPIO 38), state-machine with explicit priority ladder (error > web > volume > track > boot), fade engine with FADE_IN/HOLD/FADE_OUT phases, warm-yellow volume bar with 24-position mapping through a diffuser, 4-color track palette (green/blue/purple/bright-yellow), solid-red error codes with debug-LED mirror, 1 Hz heartbeat on the on-board LED. Startup errors from main.c now surface on the ring.

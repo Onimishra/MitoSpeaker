@@ -231,11 +231,36 @@ static void close_file(void) {
     s_last_tick_pos_ms = 0;
 }
 
-// Approximate-seek to target_ms. Reads a chunk, decodes the first MP3
-// frame to find its bitrate, and fseeks to byte_offset ≈ target_ms *
-// bitrate / 8000. Exact for CBR, imprecise for VBR (a few seconds off
-// over long tracks). The decode loop handles the inevitable resync at the
-// landing point since MP3 frames are self-synchronizing.
+// Parse an ID3v2 header at the current file position (file assumed to be
+// positioned at byte 0). Returns the byte offset where audio data starts:
+// 0 if no ID3v2 present, otherwise 10 + declared tag size (+10 more if the
+// "footer present" flag is set, which is rare). On any read error, returns
+// 0 so the caller treats the file as tag-less and probes from byte 0.
+//
+// Commercial MP3 files routinely carry ID3v2 tags of tens of KB (embedded
+// album art); skipping past the tag is required to find the real first
+// MP3 frame header. ID3v2 size is encoded as a 4-byte syncsafe integer:
+// each byte contributes 7 bits so the raw bytes never contain 0xFF 0xFx
+// and collide with MP3 sync words.
+static uint32_t id3v2_audio_start(void) {
+    uint8_t h[10];
+    if (fread(h, 1, sizeof(h), s_file) != sizeof(h)) return 0;
+    if (h[0] != 'I' || h[1] != 'D' || h[2] != '3')   return 0;
+    uint32_t tag_size = ((uint32_t)(h[6] & 0x7F) << 21) |
+                        ((uint32_t)(h[7] & 0x7F) << 14) |
+                        ((uint32_t)(h[8] & 0x7F) <<  7) |
+                        ((uint32_t)(h[9] & 0x7F));
+    uint32_t start = 10 + tag_size;
+    if (h[5] & 0x10) start += 10;  // footer present
+    return start;
+}
+
+// Approximate-seek to target_ms. Skips any ID3v2 tag, decodes the first
+// MP3 frame after it to read bitrate, and fseeks to
+//   audio_start + target_ms * bitrate / 8000.
+// Exact for CBR, imprecise for VBR (a few seconds off over long tracks).
+// The decode loop handles resync at the landing point since MP3 frames
+// are self-synchronizing.
 //
 // Side effects (on success): s_samples_played is set to reflect the seek
 // target, s_current_rate / s_current_chans mirror the probed frame. On
@@ -243,9 +268,16 @@ static void close_file(void) {
 static bool seek_to_position_ms(uint32_t target_ms) {
     if (target_ms == 0) return true;
 
+    // Rewind and inspect ID3v2 header.
+    if (fseek(s_file, 0, SEEK_SET) != 0) return false;
+    uint32_t audio_start = id3v2_audio_start();
+
+    // Probe from the first audio byte.
+    if (fseek(s_file, (long)audio_start, SEEK_SET) != 0) return false;
+
     uint8_t probe[1024];
     size_t n = fread(probe, 1, sizeof(probe), s_file);
-    if (n == 0) return false;
+    if (n < 4) return false;
 
     int offset = MP3FindSyncWord(probe, n);
     if (offset < 0) return false;
@@ -260,12 +292,14 @@ static bool seek_to_position_ms(uint32_t target_ms) {
     MP3GetLastFrameInfo(s_mp3, &fi);
     if (fi.bitrate <= 0 || fi.samprate <= 0) return false;
 
-    uint32_t byte_offset =
+    uint32_t audio_byte_offset =
         (uint32_t)(((uint64_t)target_ms * (uint64_t)fi.bitrate) / 8000ULL);
-    if (fseek(s_file, (long)byte_offset, SEEK_SET) != 0) return false;
+    uint32_t file_offset = audio_start + audio_byte_offset;
+
+    if (fseek(s_file, (long)file_offset, SEEK_SET) != 0) return false;
 
     // Buffered bytes from the probe read are past the seek point now;
-    // the next real decode call should refill from the new file position.
+    // the next real decode call will refill from the new file position.
     s_bytes_in         = 0;
     s_samples_played   = (uint32_t)(((uint64_t)target_ms *
                                      (uint64_t)fi.samprate) / 1000ULL);
