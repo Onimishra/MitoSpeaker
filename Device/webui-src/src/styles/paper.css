@@ -1,0 +1,57 @@
+/* ============================================================
+   MITO — Paper & Halftone textures — zero-asset SVG-in-CSS
+   ============================================================ */
+
+.paper {
+  background-color: var(--paper-0);
+  background-image:
+    url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240' viewBox='0 0 240 240'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' seed='7'/><feColorMatrix values='0 0 0 0 0.10  0 0 0 0 0.08  0 0 0 0 0.06  0 0 0 0.22 0'/></filter><rect width='240' height='240' filter='url(%23n)'/></svg>");
+  background-size: 240px 240px;
+  background-repeat: repeat;
+}
+
+.paper--light {
+  background-color: var(--paper-00);
+  background-image:
+    url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240' viewBox='0 0 240 240'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' seed='7'/><feColorMatrix values='0 0 0 0 0.10  0 0 0 0 0.08  0 0 0 0 0.06  0 0 0 0.16 0'/></filter><rect width='240' height='240' filter='url(%23n)'/></svg>");
+  background-size: 240px 240px;
+}
+
+.paper--ink {
+  background-color: var(--ink-0);
+  background-image:
+    url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240' viewBox='0 0 240 240'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' seed='11'/><feColorMatrix values='0 0 0 0 0.95  0 0 0 0 0.92  0 0 0 0 0.84  0 0 0 0.10 0'/></filter><rect width='240' height='240' filter='url(%23n)'/></svg>");
+  color: var(--fg-inverse);
+}
+
+.halftone {
+  background-image: radial-gradient(circle at center,
+    currentColor 1.2px,
+    transparent 1.6px);
+  background-size: 8px 8px;
+  color: var(--ink-0);
+  opacity: 0.14;
+}
+.halftone--md { background-size: 12px 12px; }
+.halftone--lg { background-size: 18px 18px; }
+.halftone--xl { background-size: 28px 28px; }
+
+.halftone--accent { color: var(--vermilion-0); opacity: 0.28; }
+.halftone--ink    { color: var(--ink-0);       opacity: 0.14; }
+.halftone--paper  { color: var(--paper-00);    opacity: 0.18; }
+
+.paper-halftone {
+  position: relative;
+  background-color: var(--paper-0);
+}
+.paper-halftone::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: radial-gradient(circle at center,
+    var(--ink-0) 1.2px,
+    transparent 1.6px);
+  background-size: 10px 10px;
+  opacity: 0.08;
+}

@@ -1,0 +1,377 @@
+/* ============================================================
+   MITO — Components
+   Depends on colors_and_type.css and paper.css.
+   ============================================================ */
+
+/* -----------------------------------------------------------
+   BUTTONS
+   ----------------------------------------------------------- */
+.btn {
+  --btn-bg: var(--paper-00);
+  --btn-fg: var(--ink-0);
+  --btn-border: var(--ink-0);
+  --btn-shadow: var(--shadow-hard);
+
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: 10px 18px;
+  font-family: var(--font-body);
+  font-weight: 600;
+  font-size: var(--fs-md);
+  line-height: 1;
+  letter-spacing: var(--ls-snug);
+  background: var(--btn-bg);
+  color: var(--btn-fg);
+  border: 1.5px solid var(--btn-border);
+  border-radius: var(--radius);
+  box-shadow: var(--btn-shadow);
+  cursor: pointer;
+  text-decoration: none;
+  transition:
+    transform var(--dur-fast) var(--ease-mech),
+    box-shadow var(--dur-fast) var(--ease-mech),
+    background-color var(--dur) var(--ease-out);
+}
+
+.btn:hover {
+  background: var(--paper-1);
+  transform: translate(-1px, -1px);
+  box-shadow: 5px 5px 0 var(--ink-0);
+}
+
+.btn:active {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 var(--ink-0);
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 3px;
+}
+
+.btn--primary {
+  --btn-bg: var(--vermilion-0);
+  --btn-fg: var(--paper-00);
+  --btn-border: var(--ink-0);
+}
+.btn--primary:hover { background: var(--vermilion-2); }
+
+.btn--ink {
+  --btn-bg: var(--ink-0);
+  --btn-fg: var(--paper-00);
+  --btn-border: var(--ink-0);
+}
+.btn--ink:hover { background: var(--ink-1); }
+
+.btn--ghost {
+  border-color: transparent;
+  box-shadow: none;
+  background: transparent;
+}
+.btn--ghost:hover {
+  background: var(--paper-1);
+  box-shadow: none;
+  transform: none;
+}
+.btn--ghost:active {
+  background: var(--paper-2);
+  transform: none;
+  box-shadow: none;
+}
+
+.btn--sm { padding: 6px 12px; font-size: var(--fs-sm); }
+.btn--lg { padding: 14px 22px; font-size: var(--fs-lg); }
+
+/* -----------------------------------------------------------
+   INPUTS
+   ----------------------------------------------------------- */
+.input,
+.textarea,
+.select {
+  display: block;
+  width: 100%;
+  padding: 10px 14px;
+  font-family: var(--font-body);
+  font-size: var(--fs-md);
+  line-height: 1.3;
+  color: var(--fg);
+  background: var(--paper-00);
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: inset 0 1px 0 rgba(26, 22, 19, 0.04);
+  transition: border-color var(--dur) var(--ease-out);
+}
+
+.input:hover,
+.textarea:hover,
+.select:hover { border-color: var(--ink-2); }
+
+.input:focus,
+.textarea:focus,
+.select:focus {
+  outline: none;
+  border-color: var(--ink-0);
+  box-shadow: 0 0 0 3px var(--vermilion-3);
+}
+
+.input::placeholder { color: var(--fg-disabled); }
+.textarea { min-height: 96px; resize: vertical; }
+
+.field-label {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  letter-spacing: var(--ls-wide);
+  text-transform: uppercase;
+  color: var(--fg-muted);
+  margin-bottom: 6px;
+}
+
+/* -----------------------------------------------------------
+   BADGES / TAGS
+   ----------------------------------------------------------- */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  letter-spacing: var(--ls-wide);
+  text-transform: uppercase;
+  border-radius: var(--radius-pill);
+  background: var(--paper-1);
+  color: var(--fg-muted);
+  border: 1px solid var(--border);
+}
+.badge--accent {
+  background: var(--vermilion-0);
+  color: var(--paper-00);
+  border-color: var(--vermilion-1);
+}
+.badge--ink {
+  background: var(--ink-0);
+  color: var(--paper-00);
+  border-color: var(--ink-0);
+}
+.badge--success {
+  background: var(--success-tint);
+  color: var(--sage-1);
+  border-color: var(--sage-0);
+}
+.badge--warn {
+  background: var(--warning-tint);
+  color: var(--mustard-1);
+  border-color: var(--mustard-1);
+}
+.badge--dot::before {
+  content: "";
+  width: 6px; height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+/* -----------------------------------------------------------
+   CARDS — both the generic surface and the NFC-card motif
+   ----------------------------------------------------------- */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: var(--s-5);
+  box-shadow: var(--shadow-sm);
+  transition:
+    transform var(--dur) var(--ease-mech),
+    box-shadow var(--dur) var(--ease-mech);
+}
+
+.card--raised {
+  border: 1.5px solid var(--ink-0);
+  box-shadow: var(--shadow-hard);
+  border-radius: var(--radius);
+}
+.card--raised:hover {
+  transform: translate(-1px, -1px);
+  box-shadow: 5px 5px 0 var(--ink-0);
+}
+
+.card--ink {
+  background: var(--ink-0);
+  color: var(--fg-inverse);
+  border: 1.5px solid var(--ink-0);
+  box-shadow: var(--shadow-hard-accent);
+}
+
+/* NFC CARD — the brand hero object. Use for album/playlist cards
+   across the app. Double-border, slight tilt on hover, halftone
+   corner stamp, and space for cover art + meta. */
+.nfc-card {
+  --nfc-bg: var(--paper-00);
+  --nfc-fg: var(--ink-0);
+  --nfc-accent: var(--vermilion-0);
+
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  aspect-ratio: 5 / 7;
+  background: var(--nfc-bg);
+  color: var(--nfc-fg);
+  border: 1.5px solid var(--ink-0);
+  border-radius: 6px;
+  padding: 8px;
+  box-shadow: var(--shadow-hard);
+  transition:
+    transform var(--dur) var(--ease-mech),
+    box-shadow var(--dur) var(--ease-mech);
+  overflow: hidden;
+}
+
+.nfc-card__inner {
+  position: relative;
+  flex: 1;
+  border: 1px solid var(--ink-0);
+  border-radius: 4px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--nfc-accent);
+  color: var(--paper-00);
+  overflow: hidden;
+}
+
+.nfc-card__inner--paper {
+  background: var(--paper-1);
+  color: var(--ink-0);
+}
+
+/* Tiny NFC chip dot in the top-right of the inner card */
+.nfc-card__chip {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 18px;
+  height: 14px;
+  border: 1px solid currentColor;
+  border-radius: 2px;
+  opacity: 0.6;
+}
+.nfc-card__chip::before,
+.nfc-card__chip::after {
+  content: "";
+  position: absolute;
+  border: 1px solid currentColor;
+  border-radius: 1px;
+  inset: 3px 4px;
+  opacity: 0.7;
+}
+.nfc-card__chip::after { inset: 5px 6px; opacity: 1; }
+
+.nfc-card__title {
+  font-family: var(--font-display);
+  font-size: 22px;
+  line-height: 1.05;
+  letter-spacing: -0.01em;
+  margin: 0;
+}
+
+.nfc-card__meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  opacity: 0.85;
+}
+
+.nfc-card:hover {
+  transform: translate(-1px, -2px) rotate(-0.6deg);
+  box-shadow: 6px 6px 0 var(--ink-0);
+}
+
+/* -----------------------------------------------------------
+   MENUS / DIVIDERS
+   ----------------------------------------------------------- */
+.menu {
+  background: var(--paper-00);
+  border: 1.5px solid var(--ink-0);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-hard);
+  padding: 6px;
+  min-width: 200px;
+}
+.menu__item {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-sm);
+  color: var(--fg);
+  cursor: pointer;
+}
+.menu__item:hover { background: var(--paper-1); }
+.menu__sep {
+  height: 1px;
+  background: var(--border);
+  margin: 6px 2px;
+}
+
+/* -----------------------------------------------------------
+   KNOB — a recurring motif, used as a progress indicator,
+   volume knob, or brand decoration. Pure CSS, scales with
+   --size.
+   ----------------------------------------------------------- */
+.knob {
+  --size: 56px;
+  --angle: 140deg;
+
+  width: var(--size);
+  height: var(--size);
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 50% 58%,
+      var(--paper-2) 0 40%,
+      var(--paper-1) 40% 62%,
+      var(--paper-3) 62% 100%);
+  border: 1.5px solid var(--ink-0);
+  box-shadow:
+    inset 0 -2px 3px rgba(0,0,0,0.15),
+    inset 0 1px 2px rgba(255,255,255,0.5),
+    var(--shadow-hard-sm);
+  position: relative;
+  transform: rotate(var(--angle));
+}
+.knob::after {
+  content: "";
+  position: absolute;
+  top: 10%;
+  left: 50%;
+  width: 3px;
+  height: 30%;
+  background: var(--ink-0);
+  border-radius: 2px;
+  transform: translateX(-50%);
+}
+
+/* -----------------------------------------------------------
+   DIVIDER — 70s print-style "rule with squares on the ends"
+   ----------------------------------------------------------- */
+.rule {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rule::before,
+.rule::after {
+  content: "";
+  flex: 1;
+  height: 1.5px;
+  background: var(--ink-0);
+}
+.rule__stamp {
+  width: 8px; height: 8px;
+  background: var(--vermilion-0);
+}

@@ -1,0 +1,243 @@
+/* ============================================================
+   MITO — Colors & Type
+   1970s warm analog · vermilion + ink on warm off-white
+   ============================================================
+
+   Fonts: system-stack fallback for the MVP — DM Serif Display /
+   Fraunces / JetBrains Mono from Google Fonts aren't reachable
+   inside the captive portal sandbox, and embedding the full
+   Unicode range is ~300 KB+ (too big for a single-file bundle).
+   The system serif stack is close enough to the design language
+   for Phase 9's first flash; a subsequent pass can subset +
+   base64-embed DM Serif Display for headings if we want the exact
+   editorial typography.
+   ============================================================ */
+
+:root {
+  /* ----------------------------------------------------------
+     COLOR — Raw palette
+     ---------------------------------------------------------- */
+
+  /* Paper — the warm off-white background system */
+  --paper-00: #FBF7EE;
+  --paper-0:  #F5EFE1;
+  --paper-1:  #EDE4D0;
+  --paper-2:  #E2D5B9;
+  --paper-3:  #CDBB98;
+
+  /* Ink — the warm near-black system */
+  --ink-00:   #0F0D0A;
+  --ink-0:    #1A1613;
+  --ink-1:    #3A2F26;
+  --ink-2:    #6B5A49;
+  --ink-3:    #9A8978;
+
+  /* Vermilion — hero accent */
+  --vermilion-0: #D94F2E;
+  --vermilion-1: #B8381B;
+  --vermilion-2: #F07352;
+  --vermilion-3: #F9D4C7;
+
+  --mustard-0: #D4A036;
+  --mustard-1: #A87A1F;
+  --mustard-2: #F2E3B8;
+
+  --sage-0: #6B7A4E;
+  --sage-1: #4A5636;
+  --sage-2: #D9DEC4;
+
+  --rust-0: #7A2E1A;
+
+  /* ----------------------------------------------------------
+     COLOR — Semantic
+     ---------------------------------------------------------- */
+  --bg:             var(--paper-0);
+  --bg-raised:      var(--paper-00);
+  --bg-sunken:      var(--paper-1);
+  --bg-inverse:     var(--ink-0);
+
+  --surface:        var(--paper-00);
+  --surface-hover:  var(--paper-1);
+  --surface-active: var(--paper-2);
+
+  --fg:             var(--ink-0);
+  --fg-muted:       var(--ink-1);
+  --fg-subtle:      var(--ink-2);
+  --fg-disabled:    var(--ink-3);
+  --fg-inverse:     var(--paper-00);
+  --fg-on-accent:   var(--paper-00);
+
+  --accent:         var(--vermilion-0);
+  --accent-hover:   var(--vermilion-2);
+  --accent-pressed: var(--vermilion-1);
+  --accent-tint:    var(--vermilion-3);
+
+  --border:         var(--paper-3);
+  --border-strong:  var(--ink-2);
+  --border-ink:     var(--ink-0);
+
+  --success:        var(--sage-0);
+  --success-tint:   var(--sage-2);
+  --warning:        var(--mustard-0);
+  --warning-tint:   var(--mustard-2);
+  --danger:         var(--vermilion-1);
+  --danger-tint:    var(--vermilion-3);
+
+  --focus-ring:     var(--ink-0);
+
+  /* ----------------------------------------------------------
+     TYPE — Families (system-stack fallbacks)
+     ---------------------------------------------------------- */
+  --font-display: Georgia, 'Times New Roman', 'Playfair Display', serif;
+  --font-body:    Georgia, 'Times New Roman', serif;
+  --font-mono:    ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+
+  /* ----------------------------------------------------------
+     TYPE — Scale (modular, 1.250)
+     ---------------------------------------------------------- */
+  --fs-xs:  12px;
+  --fs-sm:  14px;
+  --fs-md:  16px;
+  --fs-lg:  18px;
+  --fs-xl:  22px;
+  --fs-2xl: 28px;
+  --fs-3xl: 36px;
+  --fs-4xl: 48px;
+  --fs-5xl: 64px;
+  --fs-6xl: 88px;
+
+  --lh-tight: 1.05;
+  --lh-snug:  1.2;
+  --lh-base:  1.5;
+  --lh-loose: 1.7;
+
+  --ls-tight: -0.02em;
+  --ls-snug:  -0.01em;
+  --ls-base:  0;
+  --ls-wide:  0.04em;
+  --ls-wider: 0.12em;
+
+  --radius-none: 0;
+  --radius-sm:   2px;
+  --radius:      4px;
+  --radius-md:   6px;
+  --radius-lg:   10px;
+  --radius-pill: 999px;
+
+  --shadow-sm: 0 1px 0 rgba(26, 22, 19, 0.06), 0 1px 2px rgba(26, 22, 19, 0.05);
+  --shadow:    0 1px 0 rgba(26, 22, 19, 0.08), 0 2px 4px rgba(26, 22, 19, 0.06), 0 6px 12px rgba(26, 22, 19, 0.05);
+  --shadow-lg: 0 2px 0 rgba(26, 22, 19, 0.10), 0 8px 20px rgba(26, 22, 19, 0.10), 0 20px 40px rgba(26, 22, 19, 0.08);
+  --shadow-hard:        4px 4px 0 var(--ink-0);
+  --shadow-hard-sm:     2px 2px 0 var(--ink-0);
+  --shadow-hard-accent: 4px 4px 0 var(--vermilion-0);
+
+  --s-1:  4px;  --s-2:  8px;  --s-3: 12px; --s-4: 16px;
+  --s-5: 24px;  --s-6: 32px;  --s-7: 48px; --s-8: 64px;
+  --s-9: 96px;  --s-10: 128px;
+
+  --ease-out:  cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in:   cubic-bezier(0.6, 0, 0.8, 0.4);
+  --ease-mech: cubic-bezier(0.85, 0, 0.15, 1);
+  --dur-fast:  120ms;
+  --dur:       200ms;
+  --dur-slow:  360ms;
+}
+
+html, body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-body);
+  font-size: var(--fs-md);
+  line-height: var(--lh-base);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.display, h1.display {
+  font-family: var(--font-display);
+  font-weight: 400;
+  font-size: var(--fs-6xl);
+  line-height: var(--lh-tight);
+  letter-spacing: var(--ls-tight);
+}
+
+h1, .h1 {
+  font-family: var(--font-display);
+  font-weight: 400;
+  font-size: var(--fs-5xl);
+  line-height: var(--lh-tight);
+  letter-spacing: var(--ls-tight);
+  margin: 0 0 var(--s-4);
+}
+h2, .h2 {
+  font-family: var(--font-display);
+  font-weight: 400;
+  font-size: var(--fs-3xl);
+  line-height: var(--lh-snug);
+  letter-spacing: var(--ls-snug);
+  margin: 0 0 var(--s-3);
+}
+h3, .h3 { font-family: var(--font-body); font-weight: 600; font-size: var(--fs-xl); line-height: var(--lh-snug); margin: 0 0 var(--s-2); }
+h4, .h4 { font-family: var(--font-body); font-weight: 600; font-size: var(--fs-lg); line-height: var(--lh-snug); margin: 0 0 var(--s-2); }
+p, .p   { font-family: var(--font-body); font-weight: 400; font-size: var(--fs-md); line-height: var(--lh-base); margin: 0 0 var(--s-4); }
+
+.lead {
+  font-family: var(--font-body);
+  font-weight: 400;
+  font-size: var(--fs-xl);
+  line-height: var(--lh-base);
+  color: var(--fg-muted);
+}
+
+.eyebrow {
+  font-family: var(--font-mono);
+  font-weight: 500;
+  font-size: var(--fs-xs);
+  line-height: 1;
+  letter-spacing: var(--ls-wider);
+  text-transform: uppercase;
+  color: var(--fg-subtle);
+}
+
+.caption {
+  font-family: var(--font-body);
+  font-style: italic;
+  font-size: var(--fs-sm);
+  line-height: var(--lh-snug);
+  color: var(--fg-subtle);
+}
+
+.label {
+  font-family: var(--font-mono);
+  font-weight: 500;
+  font-size: var(--fs-xs);
+  letter-spacing: var(--ls-wide);
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+
+code, .code, pre {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  background: var(--paper-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.1em 0.35em;
+}
+pre { padding: var(--s-4); line-height: var(--lh-base); overflow-x: auto; }
+
+a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+  text-decoration-thickness: 1px;
+  transition: color var(--dur) var(--ease-out);
+}
+a:hover { color: var(--accent-pressed); }
+
+hr { border: 0; border-top: 1px solid var(--border); margin: var(--s-6) 0; }
+
+::selection {
+  background: var(--vermilion-0);
+  color: var(--paper-00);
+}

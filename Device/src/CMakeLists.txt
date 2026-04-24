@@ -36,8 +36,24 @@ idf_component_register(
 # webui.c's externs expect. `BINARY` keeps the blob byte-exact (no NUL
 # terminator added); we rely on `_end - _start` in webui.c, not on the
 # blob being a C string.
-set(WEBUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../webui")
+# Three kinds of embedded blobs:
+#   1. Captive-portal landing page (webui/index.html) + its CSS/JS — shown
+#      in the OS's captive modal right after the user joins the AP.
+#      Inline, tiny, self-contained per the 7b notes.
+#   2. Built Phase-9 management SPA (webui-src/dist/manage.html) — the
+#      full React app served at /manage, produced by `npm run build` in
+#      Device/webui-src/. See Device/webui-src/README.md.
+#
+# The SPA is an optional build product — on a fresh checkout it doesn't
+# exist until someone runs the build. We fall back to a tiny stub file
+# so the firmware still compiles; serving /manage from the stub shows
+# a helpful "run npm build" message instead of a link error.
+
+set(WEBUI_DIR     "${CMAKE_CURRENT_SOURCE_DIR}/../webui")
+set(WEBUI_SPA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../webui-src/dist")
 set(_webui_embed_script "$ENV{IDF_PATH}/tools/cmake/scripts/data_file_embed_asm.cmake")
+
+# Captive-portal static assets.
 foreach(_blob index.html style.css app.js)
     set(_data_file "${WEBUI_DIR}/${_blob}")
     set(_asm_file  "${CMAKE_BINARY_DIR}/${_blob}.S")
@@ -52,6 +68,29 @@ foreach(_blob index.html style.css app.js)
     if(NOT _webui_embed_rc EQUAL 0)
         message(FATAL_ERROR "Failed to embed ${_blob} (rc=${_webui_embed_rc})")
     endif()
-    # Attach the generated .S to this component so SCons/ld pick it up.
     target_sources(${COMPONENT_LIB} PRIVATE "${_asm_file}")
 endforeach()
+
+# Management SPA — pick the real build if it exists, else a small stub
+# that tells the user to run `npm run build`. The stub file lives in
+# webui-src/ itself so we don't depend on build output existing.
+set(_manage_source "${WEBUI_SPA_DIR}/manage.html")
+if(NOT EXISTS "${_manage_source}")
+    set(_manage_source "${CMAKE_CURRENT_SOURCE_DIR}/../webui-src/manage-stub.html")
+    message(STATUS "webui-src/dist/manage.html not found — embedding stub. "
+                   "Run `npm install && npm run build` in Device/webui-src/ "
+                   "to build the real management SPA.")
+endif()
+set(_manage_asm "${CMAKE_BINARY_DIR}/manage.html.S")
+execute_process(
+    COMMAND ${CMAKE_COMMAND}
+            -D "DATA_FILE=${_manage_source}"
+            -D "SOURCE_FILE=${_manage_asm}"
+            -D "FILE_TYPE=BINARY"
+            -P "${_webui_embed_script}"
+    RESULT_VARIABLE _manage_embed_rc
+)
+if(NOT _manage_embed_rc EQUAL 0)
+    message(FATAL_ERROR "Failed to embed manage.html (rc=${_manage_embed_rc})")
+endif()
+target_sources(${COMPONENT_LIB} PRIVATE "${_manage_asm}")

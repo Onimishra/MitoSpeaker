@@ -72,12 +72,18 @@ static const char *TAG = "webui";
 
 // --------------------------- embedded assets ---------------------------
 
-extern const uint8_t index_html_start[] asm("_binary_index_html_start");
-extern const uint8_t index_html_end[]   asm("_binary_index_html_end");
-extern const uint8_t style_css_start[]  asm("_binary_style_css_start");
-extern const uint8_t style_css_end[]    asm("_binary_style_css_end");
-extern const uint8_t app_js_start[]     asm("_binary_app_js_start");
-extern const uint8_t app_js_end[]       asm("_binary_app_js_end");
+extern const uint8_t index_html_start[]  asm("_binary_index_html_start");
+extern const uint8_t index_html_end[]    asm("_binary_index_html_end");
+extern const uint8_t style_css_start[]   asm("_binary_style_css_start");
+extern const uint8_t style_css_end[]     asm("_binary_style_css_end");
+extern const uint8_t app_js_start[]      asm("_binary_app_js_start");
+extern const uint8_t app_js_end[]        asm("_binary_app_js_end");
+// Management SPA — built from Device/webui-src/ via `npm run build`.
+// Falls back to a stub page (manage-stub.html in that same dir) at
+// CMake configure time if the build artifact doesn't exist yet; the
+// symbol is always present.
+extern const uint8_t manage_html_start[] asm("_binary_manage_html_start");
+extern const uint8_t manage_html_end[]   asm("_binary_manage_html_end");
 
 // --------------------------- state ---------------------------
 
@@ -143,9 +149,10 @@ typedef struct {
 } static_asset_t;
 
 static const static_asset_t STATIC_ASSETS[] = {
-    { "/",           "text/html; charset=utf-8",           index_html_start, index_html_end },
-    { "/style.css",  "text/css; charset=utf-8",            style_css_start,  style_css_end  },
-    { "/app.js",     "application/javascript; charset=utf-8", app_js_start,     app_js_end  },
+    { "/",           "text/html; charset=utf-8",           index_html_start,  index_html_end  },
+    { "/style.css",  "text/css; charset=utf-8",            style_css_start,   style_css_end   },
+    { "/app.js",     "application/javascript; charset=utf-8", app_js_start,      app_js_end      },
+    { "/manage",     "text/html; charset=utf-8",           manage_html_start, manage_html_end },
 };
 #define STATIC_ASSET_COUNT (sizeof(STATIC_ASSETS) / sizeof(STATIC_ASSETS[0]))
 

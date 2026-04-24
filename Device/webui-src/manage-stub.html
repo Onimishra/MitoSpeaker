@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Mito · Manage</title>
+  <style>
+    :root { --paper: #FBF7EE; --ink: #1A1613; --vermilion: #D94F2E; --border: #CDBB98; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 3rem 1.5rem;
+      font-family: Georgia, 'Times New Roman', serif;
+      color: var(--ink);
+      background: var(--paper);
+      min-height: 100vh;
+    }
+    main { max-width: 540px; margin: 0 auto; }
+    h1 { font-size: 2.5rem; margin: 0 0 1rem; color: var(--vermilion); }
+    code {
+      font-family: ui-monospace, Menlo, monospace;
+      background: #EDE4D0; border: 1px solid var(--border);
+      padding: 0.1em 0.35em; border-radius: 2px;
+      font-size: 0.9em;
+    }
+    .box {
+      border: 1.5px solid var(--ink);
+      padding: 1.5rem;
+      box-shadow: 4px 4px 0 var(--ink);
+      margin-top: 1.5rem;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Manage SPA not built</h1>
+    <p>
+      The firmware is running with a stub for the management UI
+      because the React SPA hasn't been built yet on this machine.
+    </p>
+    <div class="box">
+      <p><strong>To build it:</strong></p>
+      <pre><code>cd Device/webui-src
+npm install
+npm run build</code></pre>
+      <p>Then reflash the firmware. The next boot will embed the real
+      manage.html at this path.</p>
+    </div>
+  </main>
+</body>
+</html>
