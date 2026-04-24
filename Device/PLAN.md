@@ -203,7 +203,7 @@ Reshapes the shutdown / power-down story around ESP32-S3 deep sleep.
 
 ---
 
-## Phase 7 — Web management mode 🟡
+## Phase 7 — Web management mode 🟡 (7d UI pending)
 
 Biggest standalone chunk; split into sub-phases.
 
@@ -259,10 +259,17 @@ Split into three sub-phases by write risk: 7c-a (read-only + exit), 7c-b (playli
 - ✅ Supporting infra: request-body JSON reader with 4 KB cap, path-segment extractor for UID paths, colon-hex UID parser. `httpd_config_t.max_uri_handlers` bumped to 16 to fit all the new routes plus 7c-c headroom.
 - ✅ Hardware verification (Apr 2026): all six endpoints round-trip correctly; JSON on SD updates within ~100 ms of mutation; cascade delete removes card + state entries as expected.
 
-#### 7c-c — Track upload + delete ⬜
-- ⬜ `POST /api/tracks` — multipart upload, streamed chunk-by-chunk directly to SD to avoid RAM buffering.
-- ⬜ `DELETE /api/tracks/:path`.
-- ⬜ Fresh-docs check on `esp_http_server`'s multipart receive API before coding.
+#### 7c-c — Track upload, delete, and metadata ✅
+- ✅ `PUT /api/tracks/<path>` — raw-body streaming upload (no multipart parsing needed; fresh-docs check confirmed `httpd_req_recv` is the primitive, no chunked-transfer support in `esp_http_server`, which is fine for our fetch-with-body clients). 4 KB chunks → `fwrite` → atomic rename via `.tmp` sibling, same pattern as the JSON state writes. 50 MB upload cap.
+- ✅ `DELETE /api/tracks/<path>` — `unlink` + reindex. Doesn't cascade into playlists (intentional — accidental delete shouldn't mass-destroy playlist references; UI cross-references `GET /api/tracks` to flag dangling entries).
+- ✅ Track metadata (title / artist / album / track_number / year) — scope expansion so users can browse by album instead of sifting hundreds of untagged filenames.
+  - Internal `track_entry_t` uses heap-allocated strings (NULL = unknown) so untagged tracks cost zero bytes of metadata; public `track_info_t` snapshot uses fixed buffers (96/64/64) at the API boundary so callers don't manage lifetimes.
+  - `content_set_track_metadata(path, title, artist, album, tn, keep_tn, year, keep_year)` mutator: NULL strings leave fields alone, `""` clears, values replace; numeric fields use a `keep_*` flag for the same semantic.
+  - `tracks.json` round-trips all fields; unknown values are omitted rather than written as `""` / `0`, keeping the file compact for large libraries.
+- ✅ `GET /api/tracks` returns full metadata; unknown fields render as JSON `null` so clients can distinguish "not set" from "empty".
+- ✅ `PATCH /api/tracks/<path>` body accepts any subset of `{title, artist, album, track_number, year}`; string field sent as `""` clears, field omitted leaves alone.
+- ✅ **Path normalization at the API boundary** — this was the bite during 7c-c bring-up. The track indexer stores absolute paths (`/sdcard/music/foo.mp3`) because playback / `fopen` need them in that form. The public API uses relative paths (`music/foo.mp3`) so URLs don't leak the VFS layout. Translation is centralized in `strip_sd_prefix` / `build_internal_path` helpers in api.c — every handler that touches a track path calls through them. Pre-existing dev-seed paths (SelfTest playlist, auto-bind) were already internal-form so no data migration needed.
+- ✅ Hardware verification (Apr 2026): upload 6 MB MP3 → 201 Created, file lands at `/sdcard/music/` and appears in `GET /api/tracks`; PATCH metadata 204, round-trips through GET with correct values; PATCH with `""` clears a field (renders `null` on read); DELETE returns 204 and file disappears from the index.
 
 ### 7d — UI pages ⬜
 - ⬜ Track list with upload button.

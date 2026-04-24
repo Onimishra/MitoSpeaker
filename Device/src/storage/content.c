@@ -67,6 +67,23 @@ typedef struct {
     uint16_t playlist_id;
 } card_binding_t;
 
+// Internal track record. Metadata strings are heap-allocated (NULL =
+// unknown) so untagged tracks cost zero bytes of metadata. The public
+// snapshot type `track_info_t` (see content.h) uses fixed buffers —
+// content_get_track copies between the two. path stays as a fixed
+// buffer because it's the primary key and every entry has one.
+typedef struct {
+    char     path[CONTENT_MAX_PATH_LEN];
+    char    *title;            // NULL = unknown
+    char    *artist;           // NULL = unknown
+    char    *album;            // NULL = unknown
+    uint16_t track_number;     // 0 = unknown
+    uint16_t year;             // 0 = unknown
+    uint32_t duration_ms;
+    uint32_t sample_rate;
+    uint8_t  channels;
+} track_entry_t;
+
 static SemaphoreHandle_t s_mutex;
 
 static playlist_t        *s_playlists;
@@ -79,7 +96,7 @@ static size_t             s_card_count, s_card_capacity;
 static playback_state_t  *s_states;
 static size_t             s_state_count, s_state_capacity;
 
-static track_info_t      *s_tracks;
+static track_entry_t     *s_tracks;
 static size_t             s_track_count, s_track_capacity;
 
 // ---- helpers ----
@@ -235,6 +252,15 @@ static void load_cards(void) {
     cJSON_Delete(root);
 }
 
+// Helper: strdup a cJSON string field if present+non-empty+has content;
+// else NULL. Lets the metadata fields round-trip "unknown" as absent in
+// the JSON (we don't write empty strings on save).
+static char *json_strdup_if_set(const cJSON *parent, const char *key) {
+    const cJSON *j = cJSON_GetObjectItemCaseSensitive(parent, key);
+    if (!cJSON_IsString(j) || !j->valuestring || !*j->valuestring) return NULL;
+    return strdup(j->valuestring);
+}
+
 static void load_tracks(void) {
     cJSON *root = read_json_file(TRACKS_PATH);
     if (!root) return;
@@ -247,20 +273,28 @@ static void load_tracks(void) {
         cJSON *path = cJSON_GetObjectItem(item, "path");
         if (!cJSON_IsString(path)) continue;
 
-        s_tracks = grow(s_tracks, sizeof(track_info_t),
+        s_tracks = grow(s_tracks, sizeof(track_entry_t),
                         s_track_count, &s_track_capacity);
         if (!s_tracks) { cJSON_Delete(root); return; }
 
-        track_info_t *t = &s_tracks[s_track_count++];
+        track_entry_t *t = &s_tracks[s_track_count++];
         memset(t, 0, sizeof(*t));
         strncpy(t->path, path->valuestring, sizeof(t->path) - 1);
 
-        cJSON *d = cJSON_GetObjectItem(item, "duration_ms");
-        cJSON *r = cJSON_GetObjectItem(item, "sample_rate");
-        cJSON *c = cJSON_GetObjectItem(item, "channels");
-        if (cJSON_IsNumber(d)) t->duration_ms = (uint32_t)d->valuedouble;
-        if (cJSON_IsNumber(r)) t->sample_rate = (uint32_t)r->valuedouble;
-        if (cJSON_IsNumber(c)) t->channels    = (uint8_t)c->valueint;
+        t->title  = json_strdup_if_set(item, "title");
+        t->artist = json_strdup_if_set(item, "artist");
+        t->album  = json_strdup_if_set(item, "album");
+
+        cJSON *tn = cJSON_GetObjectItem(item, "track_number");
+        cJSON *y  = cJSON_GetObjectItem(item, "year");
+        cJSON *d  = cJSON_GetObjectItem(item, "duration_ms");
+        cJSON *r  = cJSON_GetObjectItem(item, "sample_rate");
+        cJSON *c  = cJSON_GetObjectItem(item, "channels");
+        if (cJSON_IsNumber(tn)) t->track_number = (uint16_t)tn->valueint;
+        if (cJSON_IsNumber(y))  t->year         = (uint16_t)y->valueint;
+        if (cJSON_IsNumber(d))  t->duration_ms  = (uint32_t)d->valuedouble;
+        if (cJSON_IsNumber(r))  t->sample_rate  = (uint32_t)r->valuedouble;
+        if (cJSON_IsNumber(c))  t->channels     = (uint8_t)c->valueint;
     }
     cJSON_Delete(root);
 }
@@ -382,12 +416,20 @@ static esp_err_t save_tracks_locked(void) {
     cJSON *arr = cJSON_AddArrayToObject(root, "tracks");
 
     for (size_t i = 0; i < s_track_count; i++) {
-        track_info_t *t = &s_tracks[i];
+        track_entry_t *t = &s_tracks[i];
         cJSON *item = cJSON_CreateObject();
         cJSON_AddStringToObject(item, "path", t->path);
-        if (t->duration_ms) cJSON_AddNumberToObject(item, "duration_ms", t->duration_ms);
-        if (t->sample_rate) cJSON_AddNumberToObject(item, "sample_rate", t->sample_rate);
-        if (t->channels)    cJSON_AddNumberToObject(item, "channels",    t->channels);
+        // Metadata: omit unknown fields entirely rather than writing
+        // empty strings / zero values. Keeps tracks.json small and
+        // round-trips cleanly via json_strdup_if_set on load.
+        if (t->title)        cJSON_AddStringToObject(item, "title",        t->title);
+        if (t->artist)       cJSON_AddStringToObject(item, "artist",       t->artist);
+        if (t->album)        cJSON_AddStringToObject(item, "album",        t->album);
+        if (t->track_number) cJSON_AddNumberToObject(item, "track_number", t->track_number);
+        if (t->year)         cJSON_AddNumberToObject(item, "year",         t->year);
+        if (t->duration_ms)  cJSON_AddNumberToObject(item, "duration_ms",  t->duration_ms);
+        if (t->sample_rate)  cJSON_AddNumberToObject(item, "sample_rate",  t->sample_rate);
+        if (t->channels)     cJSON_AddNumberToObject(item, "channels",     t->channels);
         cJSON_AddItemToArray(arr, item);
     }
 
@@ -552,6 +594,14 @@ void content_get_counts(uint16_t *playlists, uint16_t *cards,
     xSemaphoreGive(s_mutex);
 }
 
+// Copy a heap-or-NULL string into a fixed caller buffer; empty string
+// if source is NULL. Truncates at dest_sz - 1 if source is longer.
+static void copy_or_empty(char *dest, size_t dest_sz, const char *src) {
+    if (!src || !*src) { dest[0] = '\0'; return; }
+    strncpy(dest, src, dest_sz - 1);
+    dest[dest_sz - 1] = '\0';
+}
+
 esp_err_t content_get_track(uint16_t index, track_info_t *out) {
     if (!out) return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
@@ -559,7 +609,17 @@ esp_err_t content_get_track(uint16_t index, track_info_t *out) {
     if (index >= s_track_count) {
         err = ESP_ERR_NOT_FOUND;
     } else {
-        *out = s_tracks[index];
+        const track_entry_t *t = &s_tracks[index];
+        memset(out, 0, sizeof(*out));
+        strncpy(out->path, t->path, sizeof(out->path) - 1);
+        copy_or_empty(out->title,  sizeof(out->title),  t->title);
+        copy_or_empty(out->artist, sizeof(out->artist), t->artist);
+        copy_or_empty(out->album,  sizeof(out->album),  t->album);
+        out->track_number = t->track_number;
+        out->year         = t->year;
+        out->duration_ms  = t->duration_ms;
+        out->sample_rate  = t->sample_rate;
+        out->channels     = t->channels;
     }
     xSemaphoreGive(s_mutex);
     return err;
@@ -745,6 +805,48 @@ esp_err_t content_delete_playlist(uint16_t id) {
     return ESP_OK;
 }
 
+// Forward declaration — find_track_locked lives below (part of the
+// reindexer section) but is needed here for content_set_track_metadata.
+static int find_track_locked(const char *path);
+
+// "Update string field": NULL means leave it alone, "" clears it,
+// anything else strdup-replaces. Caller holds the mutex.
+static esp_err_t update_string_field_locked(char **field, const char *value) {
+    if (!value) return ESP_OK;          // leave unchanged
+    free(*field);
+    *field = NULL;
+    if (!*value) return ESP_OK;          // "" = clear
+    char *dup = strdup(value);
+    if (!dup) return ESP_ERR_NO_MEM;
+    *field = dup;
+    return ESP_OK;
+}
+
+esp_err_t content_set_track_metadata(const char *path,
+                                     const char *title,
+                                     const char *artist,
+                                     const char *album,
+                                     uint16_t track_number, bool keep_track_number,
+                                     uint16_t year,         bool keep_year) {
+    if (!path || !*path) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    int idx = find_track_locked(path);
+    if (idx < 0) {
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_NOT_FOUND;
+    }
+    track_entry_t *t = &s_tracks[idx];
+    esp_err_t err = ESP_OK;
+    if (err == ESP_OK) err = update_string_field_locked(&t->title,  title);
+    if (err == ESP_OK) err = update_string_field_locked(&t->artist, artist);
+    if (err == ESP_OK) err = update_string_field_locked(&t->album,  album);
+    if (!keep_track_number) t->track_number = track_number;
+    if (!keep_year)         t->year         = year;
+    xSemaphoreGive(s_mutex);
+    if (err == ESP_OK) request_save(CONTENT_COLL_TRACKS);
+    return err;
+}
+
 esp_err_t content_replace_playlist_tracks(uint16_t id,
                                           const char * const *paths,
                                           size_t count) {
@@ -814,11 +916,19 @@ static int find_track_locked(const char *path) {
 
 // Per-path marker array used during reconciliation: 1 = still present on
 // disk, 0 = missing. Size matches s_track_count at scan start.
+// Free the heap strings owned by this track entry. Doesn't touch the
+// fixed-size `path` field.
+static void track_entry_free_strings(track_entry_t *t) {
+    free(t->title);  t->title = NULL;
+    free(t->artist); t->artist = NULL;
+    free(t->album);  t->album = NULL;
+}
+
 static void track_insert_locked(const char *path) {
-    s_tracks = grow(s_tracks, sizeof(track_info_t),
+    s_tracks = grow(s_tracks, sizeof(track_entry_t),
                     s_track_count, &s_track_capacity);
     if (!s_tracks) return;
-    track_info_t *t = &s_tracks[s_track_count++];
+    track_entry_t *t = &s_tracks[s_track_count++];
     memset(t, 0, sizeof(*t));
     strncpy(t->path, path, sizeof(t->path) - 1);
 }
@@ -830,10 +940,13 @@ static int track_compact_locked(const uint8_t *seen, size_t seen_len) {
     size_t w = 0;
     for (size_t r = 0; r < s_track_count; r++) {
         if (r < seen_len && !seen[r]) {
+            // Entry is being dropped — free its heap strings so we
+            // don't leak.
+            track_entry_free_strings(&s_tracks[r]);
             removed++;
             continue;
         }
-        if (w != r) s_tracks[w] = s_tracks[r];
+        if (w != r) s_tracks[w] = s_tracks[r];   // struct copy moves the heap pointers with the entry
         w++;
     }
     s_track_count = w;

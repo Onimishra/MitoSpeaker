@@ -23,6 +23,14 @@
 #define CONTENT_MAX_UID_LEN          10
 #define CONTENT_INVALID_ID            0   // 0 reserved as "none"
 
+// Track metadata field size caps. Cover ~all real-world ID3 tags;
+// longer values truncate on the way out. Internal storage is
+// heap-allocated (so untagged tracks cost zero bytes of metadata) —
+// these caps only apply to the fixed-size public snapshot struct.
+#define CONTENT_MAX_TITLE_LEN        96
+#define CONTENT_MAX_ARTIST_LEN       64
+#define CONTENT_MAX_ALBUM_LEN        64
+
 // --- value types ---
 
 // How the device picks a starting point when a card is inserted that has
@@ -49,11 +57,25 @@ typedef struct {
 } playback_state_t;
 
 // Cached metadata for one audio file on the SD. Path is the canonical key
-// (case preserved as FatFs returned it). duration_ms / sample_rate / channels
-// are 0 until a consumer (playback, web UI probe, decoder) populates them —
-// the indexer only fills in `path`.
+// (case preserved as FatFs returned it). This struct is a *snapshot* the
+// accessors fill into caller-owned memory — internal storage uses heap
+// pointers so untagged tracks cost zero bytes of metadata, but the API
+// boundary copies into fixed buffers so callers don't have to manage
+// lifetimes or take the content mutex while reading.
+//
+// Fields that may be unknown:
+//   - title/artist/album: empty string ("") means unknown (e.g., the
+//     indexer saw the file but no PATCH /api/tracks has set metadata yet)
+//   - track_number / year: 0 means unknown
+//   - duration_ms / sample_rate / channels: 0 until a consumer (playback,
+//     decoder probe) populates them
 typedef struct {
-    char     path[CONTENT_MAX_PATH_LEN];
+    char     path  [CONTENT_MAX_PATH_LEN];
+    char     title [CONTENT_MAX_TITLE_LEN];
+    char     artist[CONTENT_MAX_ARTIST_LEN];
+    char     album [CONTENT_MAX_ALBUM_LEN];
+    uint16_t track_number;
+    uint16_t year;
     uint32_t duration_ms;
     uint32_t sample_rate;
     uint8_t  channels;
@@ -142,6 +164,19 @@ esp_err_t content_reindex_tracks(int *out_added, int *out_removed);
 esp_err_t content_create_playlist(const char *name, uint16_t *id_out);
 esp_err_t content_add_track_to_playlist(uint16_t playlist_id, const char *path);
 esp_err_t content_set_playlist_config(uint16_t playlist_id, playlist_config_t cfg);
+
+// Update metadata for the track identified by `path`. Any string
+// argument may be NULL to leave that field unchanged; pass an empty
+// string "" to clear a field. `track_number`/`year` follow the same
+// unchanged-vs-clear rule via the keep_* flags (true = ignore the
+// value, false = overwrite, including to 0 = unknown).
+// Returns ESP_ERR_NOT_FOUND if the path isn't in the track index.
+esp_err_t content_set_track_metadata(const char *path,
+                                     const char *title,
+                                     const char *artist,
+                                     const char *album,
+                                     uint16_t track_number, bool keep_track_number,
+                                     uint16_t year,         bool keep_year);
 
 // Rename in place. Returns ESP_ERR_NOT_FOUND if the id is unknown.
 esp_err_t content_rename_playlist(uint16_t playlist_id, const char *new_name);
