@@ -259,6 +259,25 @@ Split into three sub-phases by write risk: 7c-a (read-only + exit), 7c-b (playli
 - ✅ Supporting infra: request-body JSON reader with 4 KB cap, path-segment extractor for UID paths, colon-hex UID parser. `httpd_config_t.max_uri_handlers` bumped to 16 to fit all the new routes plus 7c-c headroom.
 - ✅ Hardware verification (Apr 2026): all six endpoints round-trip correctly; JSON on SD updates within ~100 ms of mutation; cascade delete removes card + state entries as expected.
 
+#### 7c-d — ID-keyed track model (refactor) ✅
+
+Landed after 7c-c. Scope expansion the user called out: with metadata editable in the UI, filesystem paths as identifiers are a leaky abstraction — a title change shouldn't force a URL change or break playlist references.
+
+- ✅ Every track gets a server-assigned integer `id` (monotonic u16, 0 reserved for CONTENT_INVALID_ID). `tracks.json` persists the id per entry; first boot after upgrade assigns ids to any legacy entry and writes them on next save.
+- ✅ Playlists store `uint16_t track_ids[]` instead of heap-string `track_paths[]`. `playlists.json` schema changes `track_paths: ["music/foo.mp3"]` → `tracks: [1, 2, 3]`. Legacy shape still parsed on load: each path string is resolved to an id via the (loaded-first) track index; unresolvable paths are dropped with a log line.
+- ✅ External API never mentions paths. URLs are `/api/tracks/:id`. JSON payloads return `id` + metadata; `tracks` arrays in playlists are integers. Filesystem layout becomes a pure implementation detail.
+- ✅ Upload flow switches from `PUT /api/tracks/<path>` to `POST /api/tracks` with the filename in an `X-Filename` header. Server sanitizes the filename and resolves collisions with a `-N` suffix (`song.mp3`, `song-1.mp3`, … up to 999). Two-phase commit via `content_begin_new_track` → stream bytes → `content_commit_new_track` / `content_abort_new_track` so a crashed upload never leaves a half-written entry in tracks.json.
+- ✅ Playback resolves playlist entries via id: `content_get_playlist_track_id(pid, i) → track_id → content_get_track_by_id → path → fopen`. One extra lookup per track change, invisible in practice. Dangling ids (referenced track was deleted) are skipped with a log line, same behaviour as missing files always had.
+- ✅ New content APIs:
+  - `content_get_track_at(index, &info)` — iteration, skips pending uploads
+  - `content_get_track_by_id(id, &info)` — lookup
+  - `content_begin_new_track(filename, &path_out, &id_out)` / `commit_new_track` / `abort_new_track` — two-phase upload
+  - `content_delete_track(id)` — unlink + index removal, no cascade
+  - `content_set_track_metadata(id, ...)` — key changed from path to id
+  - `content_get_playlist_track_id(pid, index, &id_out)` — playback uses this
+  - `content_replace_playlist_tracks(pid, uint16_t *ids, count)` — signature changed
+- ✅ Hardware verification (Apr 2026): POST upload returns 201 + new id; PATCH by id 204s and round-trips through GET; DELETE by id 204s; playlist detail returns `tracks: [1, 2]`; PATCH `{"track_ids":[2,1]}` reorders; SelfTest playback still works after reboot with the new schema.
+
 #### 7c-c — Track upload, delete, and metadata ✅
 - ✅ `PUT /api/tracks/<path>` — raw-body streaming upload (no multipart parsing needed; fresh-docs check confirmed `httpd_req_recv` is the primitive, no chunked-transfer support in `esp_http_server`, which is fine for our fetch-with-body clients). 4 KB chunks → `fwrite` → atomic rename via `.tmp` sibling, same pattern as the JSON state writes. 50 MB upload cap.
 - ✅ `DELETE /api/tracks/<path>` — `unlink` + reindex. Doesn't cascade into playlists (intentional — accidental delete shouldn't mass-destroy playlist references; UI cross-references `GET /api/tracks` to flag dangling entries).

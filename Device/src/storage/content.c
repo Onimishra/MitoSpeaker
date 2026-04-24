@@ -32,6 +32,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <time.h>
 
 #define SD_MOUNT            "/sdcard"
@@ -55,7 +56,7 @@ static const char *TAG = "content";
 typedef struct {
     uint16_t           id;
     char               name[CONTENT_MAX_NAME_LEN];
-    char             **track_paths;   // heap array of heap strings
+    uint16_t          *track_ids;     // heap array of track ids
     uint16_t           track_count;
     uint16_t           track_capacity;
     playlist_config_t  config;
@@ -68,17 +69,21 @@ typedef struct {
 } card_binding_t;
 
 // Internal track record. Metadata strings are heap-allocated (NULL =
-// unknown) so untagged tracks cost zero bytes of metadata. The public
-// snapshot type `track_info_t` (see content.h) uses fixed buffers —
-// content_get_track copies between the two. path stays as a fixed
-// buffer because it's the primary key and every entry has one.
+// unknown) so untagged tracks cost zero bytes of metadata. `id` is the
+// canonical identifier externally; `path` is the filesystem location
+// used only for fopen / indexer bookkeeping. `pending` is set while
+// an upload is in progress (entry reserved but file not yet committed
+// to disk) so a crashed upload doesn't leave the entry visible in the
+// listing between begin_new_track and commit/abort.
 typedef struct {
+    uint16_t id;
+    bool     pending;          // true between begin_new_track and commit/abort
     char     path[CONTENT_MAX_PATH_LEN];
     char    *title;            // NULL = unknown
-    char    *artist;           // NULL = unknown
-    char    *album;            // NULL = unknown
+    char    *artist;
+    char    *album;
     uint16_t track_number;     // 0 = unknown
-    uint16_t year;             // 0 = unknown
+    uint16_t year;
     uint32_t duration_ms;
     uint32_t sample_rate;
     uint8_t  channels;
@@ -98,6 +103,7 @@ static size_t             s_state_count, s_state_capacity;
 
 static track_entry_t     *s_tracks;
 static size_t             s_track_count, s_track_capacity;
+static uint16_t           s_next_track_id = 1;   // 0 reserved as CONTENT_INVALID_ID
 
 // ---- helpers ----
 
@@ -169,9 +175,14 @@ static void load_playlists(void) {
     cJSON_ArrayForEach(item, arr) {
         cJSON *id    = cJSON_GetObjectItem(item, "id");
         cJSON *name  = cJSON_GetObjectItem(item, "name");
-        cJSON *tps   = cJSON_GetObjectItem(item, "track_paths");
+        // Current schema uses `tracks` holding integer ids. Legacy
+        // schema used `track_paths` holding path strings; still
+        // accepted here for a one-time migration on first boot.
+        cJSON *tracks_j = cJSON_GetObjectItem(item, "tracks");
+        cJSON *legacy_paths = cJSON_GetObjectItem(item, "track_paths");
         cJSON *cfg   = cJSON_GetObjectItem(item, "config");
-        if (!cJSON_IsNumber(id) || !cJSON_IsString(name) || !cJSON_IsArray(tps)) continue;
+        if (!cJSON_IsNumber(id) || !cJSON_IsString(name)) continue;
+        if (!cJSON_IsArray(tracks_j) && !cJSON_IsArray(legacy_paths)) continue;
 
         s_playlists = grow(s_playlists, sizeof(playlist_t),
                            s_playlist_count, &s_playlist_capacity);
@@ -202,21 +213,52 @@ static void load_playlists(void) {
             p->config.auto_advance = cJSON_IsTrue(aa);
         }
 
-        int n = cJSON_GetArraySize(tps);
-        for (int i = 0; i < n; i++) {
-            cJSON *tp = cJSON_GetArrayItem(tps, i);
-            if (!cJSON_IsString(tp)) continue;
-            // Bridge variable: track_capacity is uint16_t but grow() takes
-            // size_t*. Casting directly would read/write 4 bytes into a
-            // 2-byte field (UB + clobbers adjacent struct members).
-            size_t cap = p->track_capacity;
-            char **new_paths = grow(p->track_paths, sizeof(char *),
-                                    p->track_count, &cap);
-            if (!new_paths) break;
-            p->track_paths    = new_paths;
-            p->track_capacity = (uint16_t)cap;
-            p->track_paths[p->track_count++] = strdup(tp->valuestring);
+        // Helper: push one id into the playlist's track_ids array.
+        // Captures p so we don't have to thread it through.
+        #define PUSH_TRACK_ID(tid) do {                                   \
+            size_t cap = p->track_capacity;                               \
+            uint16_t *new_ids = grow(p->track_ids, sizeof(uint16_t),     \
+                                     p->track_count, &cap);               \
+            if (!new_ids) break;                                          \
+            p->track_ids      = new_ids;                                  \
+            p->track_capacity = (uint16_t)cap;                            \
+            p->track_ids[p->track_count++] = (tid);                       \
+        } while (0)
+
+        if (cJSON_IsArray(tracks_j)) {
+            int n = cJSON_GetArraySize(tracks_j);
+            for (int i = 0; i < n; i++) {
+                cJSON *entry = cJSON_GetArrayItem(tracks_j, i);
+                if (!cJSON_IsNumber(entry)) continue;
+                uint16_t tid = (uint16_t)entry->valueint;
+                if (tid == 0) continue;
+                PUSH_TRACK_ID(tid);
+            }
+        } else {
+            // Legacy migration: resolve each path string to a track id.
+            // Requires s_tracks to be loaded first (see content_init).
+            // Unresolvable paths are dropped — they were already
+            // dangling from the user's perspective.
+            int n = cJSON_GetArraySize(legacy_paths);
+            int migrated = 0, dropped = 0;
+            for (int i = 0; i < n; i++) {
+                cJSON *tp = cJSON_GetArrayItem(legacy_paths, i);
+                if (!cJSON_IsString(tp)) continue;
+                uint16_t tid = 0;
+                for (size_t k = 0; k < s_track_count; k++) {
+                    if (strcmp(s_tracks[k].path, tp->valuestring) == 0) {
+                        tid = s_tracks[k].id; break;
+                    }
+                }
+                if (tid) { PUSH_TRACK_ID(tid); migrated++; }
+                else     { dropped++; }
+            }
+            if (migrated || dropped) {
+                ESP_LOGI(TAG, "playlist %u: migrated %d / dropped %d legacy track paths",
+                         p->id, migrated, dropped);
+            }
         }
+        #undef PUSH_TRACK_ID
 
         if (p->id >= s_next_playlist_id) s_next_playlist_id = p->id + 1;
     }
@@ -268,6 +310,9 @@ static void load_tracks(void) {
     cJSON *arr = cJSON_GetObjectItem(root, "tracks");
     if (!cJSON_IsArray(arr)) { cJSON_Delete(root); return; }
 
+    // Two-pass: first pass assigns s_next_track_id as we go, tracking
+    // the highest id we see so the counter doesn't collide with
+    // existing ids (file may have been written by a previous version).
     cJSON *item;
     cJSON_ArrayForEach(item, arr) {
         cJSON *path = cJSON_GetObjectItem(item, "path");
@@ -280,6 +325,14 @@ static void load_tracks(void) {
         track_entry_t *t = &s_tracks[s_track_count++];
         memset(t, 0, sizeof(*t));
         strncpy(t->path, path->valuestring, sizeof(t->path) - 1);
+
+        cJSON *id_j = cJSON_GetObjectItem(item, "id");
+        if (cJSON_IsNumber(id_j) && id_j->valueint > 0 && id_j->valueint < 65535) {
+            t->id = (uint16_t)id_j->valueint;
+            if (t->id >= s_next_track_id) s_next_track_id = t->id + 1;
+        }
+        // else: id assigned in the post-pass below so we know the high
+        // water mark.
 
         t->title  = json_strdup_if_set(item, "title");
         t->artist = json_strdup_if_set(item, "artist");
@@ -297,6 +350,22 @@ static void load_tracks(void) {
         if (cJSON_IsNumber(c))  t->channels     = (uint8_t)c->valueint;
     }
     cJSON_Delete(root);
+
+    // Migration path: any entry without a stored id gets one now,
+    // above the high-water mark of entries that did have one. This
+    // makes first-boot-after-upgrade idempotent — subsequent saves
+    // emit the ids and reloads preserve them.
+    bool assigned_any = false;
+    for (size_t i = 0; i < s_track_count; i++) {
+        if (s_tracks[i].id == 0) {
+            s_tracks[i].id = s_next_track_id++;
+            assigned_any = true;
+        }
+    }
+    if (assigned_any) {
+        ESP_LOGI(TAG, "load_tracks: migrated legacy entries (assigned ids), "
+                      "will be saved on next state change");
+    }
 }
 
 static void load_states(void) {
@@ -341,9 +410,9 @@ static esp_err_t save_playlists_locked(void) {
         cJSON_AddNumberToObject(item, "id", p->id);
         cJSON_AddStringToObject(item, "name", p->name);
 
-        cJSON *tps = cJSON_AddArrayToObject(item, "track_paths");
+        cJSON *tids = cJSON_AddArrayToObject(item, "tracks");
         for (uint16_t k = 0; k < p->track_count; k++) {
-            cJSON_AddItemToArray(tps, cJSON_CreateString(p->track_paths[k]));
+            cJSON_AddItemToArray(tids, cJSON_CreateNumber(p->track_ids[k]));
         }
 
         cJSON *cfg = cJSON_AddObjectToObject(item, "config");
@@ -417,7 +486,9 @@ static esp_err_t save_tracks_locked(void) {
 
     for (size_t i = 0; i < s_track_count; i++) {
         track_entry_t *t = &s_tracks[i];
+        if (t->pending) continue;   // skip in-flight uploads
         cJSON *item = cJSON_CreateObject();
+        cJSON_AddNumberToObject(item, "id",   t->id);
         cJSON_AddStringToObject(item, "path", t->path);
         // Metadata: omit unknown fields entirely rather than writing
         // empty strings / zero values. Keeps tracks.json small and
@@ -447,9 +518,14 @@ esp_err_t content_init(void) {
     s_mutex = xSemaphoreCreateMutex();
     if (!s_mutex) return ESP_ERR_NO_MEM;
 
+    // Order matters: tracks first, so the (legacy) path-based
+    // playlist loader can resolve path strings to ids by scanning
+    // the track index. Post-migration playlists store ids directly
+    // and the order no longer matters, but we leave it this way
+    // since it's also natural (tracks are the leaves).
+    load_tracks();
     load_playlists();
     load_cards();
-    load_tracks();
     load_states();
 
     // Ensure each file exists on disk with valid empty shape if it didn't
@@ -528,17 +604,16 @@ esp_err_t content_get_playlist_info(uint16_t id,
     return err;
 }
 
-esp_err_t content_get_playlist_track(uint16_t id, uint16_t index,
-                                     char *path_out, size_t path_sz) {
-    if (!path_out || path_sz == 0) return ESP_ERR_INVALID_ARG;
+esp_err_t content_get_playlist_track_id(uint16_t id, uint16_t index,
+                                        uint16_t *track_id_out) {
+    if (!track_id_out) return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     playlist_t *p = find_playlist_locked(id);
     esp_err_t err = ESP_OK;
     if (!p || index >= p->track_count) {
         err = ESP_ERR_NOT_FOUND;
     } else {
-        strncpy(path_out, p->track_paths[index], path_sz - 1);
-        path_out[path_sz - 1] = '\0';
+        *track_id_out = p->track_ids[index];
     }
     xSemaphoreGive(s_mutex);
     return err;
@@ -602,24 +677,54 @@ static void copy_or_empty(char *dest, size_t dest_sz, const char *src) {
     dest[dest_sz - 1] = '\0';
 }
 
-esp_err_t content_get_track(uint16_t index, track_info_t *out) {
+// Fill a public-facing snapshot from an internal entry. Caller holds
+// the mutex. Shared between content_get_track_at and
+// content_get_track_by_id.
+static void track_entry_to_info_locked(const track_entry_t *t, track_info_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->id           = t->id;
+    strncpy(out->path, t->path, sizeof(out->path) - 1);
+    copy_or_empty(out->title,  sizeof(out->title),  t->title);
+    copy_or_empty(out->artist, sizeof(out->artist), t->artist);
+    copy_or_empty(out->album,  sizeof(out->album),  t->album);
+    out->track_number = t->track_number;
+    out->year         = t->year;
+    out->duration_ms  = t->duration_ms;
+    out->sample_rate  = t->sample_rate;
+    out->channels     = t->channels;
+}
+
+esp_err_t content_get_track_at(uint16_t index, track_info_t *out) {
     if (!out) return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    esp_err_t err = ESP_OK;
-    if (index >= s_track_count) {
-        err = ESP_ERR_NOT_FOUND;
-    } else {
-        const track_entry_t *t = &s_tracks[index];
-        memset(out, 0, sizeof(*out));
-        strncpy(out->path, t->path, sizeof(out->path) - 1);
-        copy_or_empty(out->title,  sizeof(out->title),  t->title);
-        copy_or_empty(out->artist, sizeof(out->artist), t->artist);
-        copy_or_empty(out->album,  sizeof(out->album),  t->album);
-        out->track_number = t->track_number;
-        out->year         = t->year;
-        out->duration_ms  = t->duration_ms;
-        out->sample_rate  = t->sample_rate;
-        out->channels     = t->channels;
+    // Skip pending (in-flight upload) entries so listings don't show
+    // files that don't exist on disk yet. Counts that include them
+    // (for diagnostics) go through content_get_counts.
+    size_t visible = 0;
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+    for (size_t i = 0; i < s_track_count; i++) {
+        if (s_tracks[i].pending) continue;
+        if (visible == index) {
+            track_entry_to_info_locked(&s_tracks[i], out);
+            err = ESP_OK;
+            break;
+        }
+        visible++;
+    }
+    xSemaphoreGive(s_mutex);
+    return err;
+}
+
+esp_err_t content_get_track_by_id(uint16_t track_id, track_info_t *out) {
+    if (!out || track_id == 0) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+    for (size_t i = 0; i < s_track_count; i++) {
+        if (s_tracks[i].pending)        continue;
+        if (s_tracks[i].id != track_id) continue;
+        track_entry_to_info_locked(&s_tracks[i], out);
+        err = ESP_OK;
+        break;
     }
     xSemaphoreGive(s_mutex);
     return err;
@@ -647,19 +752,19 @@ esp_err_t content_create_playlist(const char *name, uint16_t *id_out) {
     return ESP_OK;
 }
 
-esp_err_t content_add_track_to_playlist(uint16_t id, const char *path) {
-    if (!path || !*path) return ESP_ERR_INVALID_ARG;
+esp_err_t content_add_track_to_playlist(uint16_t id, uint16_t track_id) {
+    if (track_id == 0) return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     playlist_t *p = find_playlist_locked(id);
     if (!p) { xSemaphoreGive(s_mutex); return ESP_ERR_NOT_FOUND; }
     // See load_playlists() — uint16_t capacity can't be the target of a
     // size_t write. Bridge through a local.
     size_t cap = p->track_capacity;
-    char **new_paths = grow(p->track_paths, sizeof(char *), p->track_count, &cap);
-    if (!new_paths) { xSemaphoreGive(s_mutex); return ESP_ERR_NO_MEM; }
-    p->track_paths    = new_paths;
+    uint16_t *new_ids = grow(p->track_ids, sizeof(uint16_t), p->track_count, &cap);
+    if (!new_ids) { xSemaphoreGive(s_mutex); return ESP_ERR_NO_MEM; }
+    p->track_ids      = new_ids;
     p->track_capacity = (uint16_t)cap;
-    p->track_paths[p->track_count++] = strdup(path);
+    p->track_ids[p->track_count++] = track_id;
     xSemaphoreGive(s_mutex);
 
     request_save(CONTENT_COLL_PLAYLISTS);
@@ -756,10 +861,10 @@ esp_err_t content_delete_playlist(uint16_t id) {
         return ESP_ERR_NOT_FOUND;
     }
 
-    // Free track-path strings + the array itself.
+    // Free the track-id array (ids themselves are just integers, no
+    // per-element heap to chase).
     playlist_t *p = &s_playlists[idx];
-    for (size_t i = 0; i < p->track_count; i++) free(p->track_paths[i]);
-    free(p->track_paths);
+    free(p->track_ids);
 
     // Shift tail down. Playlist count is small; memmove is fine.
     memmove(&s_playlists[idx], &s_playlists[idx + 1],
@@ -805,9 +910,18 @@ esp_err_t content_delete_playlist(uint16_t id) {
     return ESP_OK;
 }
 
-// Forward declaration — find_track_locked lives below (part of the
-// reindexer section) but is needed here for content_set_track_metadata.
-static int find_track_locked(const char *path);
+// Forward declarations — implementations are in the indexer section
+// below but these are needed by mutators defined earlier.
+static int  find_track_locked(const char *path);
+static void track_entry_free_strings(track_entry_t *t);
+
+static int find_track_by_id_locked(uint16_t track_id) {
+    if (track_id == 0) return -1;
+    for (size_t i = 0; i < s_track_count; i++) {
+        if (s_tracks[i].id == track_id) return (int)i;
+    }
+    return -1;
+}
 
 // "Update string field": NULL means leave it alone, "" clears it,
 // anything else strdup-replaces. Caller holds the mutex.
@@ -822,15 +936,15 @@ static esp_err_t update_string_field_locked(char **field, const char *value) {
     return ESP_OK;
 }
 
-esp_err_t content_set_track_metadata(const char *path,
+esp_err_t content_set_track_metadata(uint16_t track_id,
                                      const char *title,
                                      const char *artist,
                                      const char *album,
                                      uint16_t track_number, bool keep_track_number,
                                      uint16_t year,         bool keep_year) {
-    if (!path || !*path) return ESP_ERR_INVALID_ARG;
+    if (track_id == 0) return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    int idx = find_track_locked(path);
+    int idx = find_track_by_id_locked(track_id);
     if (idx < 0) {
         xSemaphoreGive(s_mutex);
         return ESP_ERR_NOT_FOUND;
@@ -847,28 +961,176 @@ esp_err_t content_set_track_metadata(const char *path,
     return err;
 }
 
-esp_err_t content_replace_playlist_tracks(uint16_t id,
-                                          const char * const *paths,
-                                          size_t count) {
-    if (count > 0 && !paths) return ESP_ERR_INVALID_ARG;
+// --- new-track reservation (upload flow) ------------------------------
 
-    // Build the new heap array OUTSIDE the mutex so a long list of
-    // strdup()s doesn't block other readers (card lookups run
-    // constantly). We swap the pointer under the mutex and free the
-    // old strings with the mutex released for the same reason.
-    char **new_paths = NULL;
+// Sanitize a user-supplied filename for use on FatFs:
+//  - strip any directory components (no "/", no "..")
+//  - allow letters, digits, hyphen, underscore, dot, space
+//  - replace anything else with underscore
+//  - enforce .mp3 extension (case-insensitive match; output always ".mp3")
+//  - truncate base at SANITIZED_BASE_MAX so we have room for "-N" suffix
+//    + ".mp3" + the parent dir path + NUL terminator.
+static void sanitize_filename(const char *in, char *out, size_t out_sz) {
+    // Find the last '/' if any — strip directory components.
+    const char *base = strrchr(in, '/');
+    base = base ? base + 1 : in;
+
+    // Copy up to (outsz - 5) bytes of the "<stem>" part; we'll append
+    // ".mp3" afterward. Also leave 4 bytes for an optional "-NN" suffix
+    // inserted at upload time in find_unique_filename.
+    size_t stem_max = (out_sz > 10) ? out_sz - 9 : 1;
+    size_t w = 0;
+
+    // Detect and strip a trailing .mp3/.MP3 etc. so we control the extension.
+    size_t in_len = strlen(base);
+    size_t stem_len = in_len;
+    if (in_len >= 4) {
+        const char *tail = base + in_len - 4;
+        if (strcasecmp(tail, ".mp3") == 0) stem_len = in_len - 4;
+    }
+
+    for (size_t i = 0; i < stem_len && w < stem_max; i++) {
+        unsigned char c = (unsigned char)base[i];
+        bool ok = isalnum(c) || c == '-' || c == '_' || c == '.' || c == ' ';
+        out[w++] = ok ? (char)c : '_';
+    }
+    if (w == 0) {
+        // fully-empty or fully-bad input → sensible fallback
+        strncpy(out, "upload", out_sz - 5);
+        w = strlen(out);
+    }
+    // Append the extension.
+    snprintf(out + w, out_sz - w, ".mp3");
+}
+
+// Given a desired filename (e.g. "song.mp3"), return the first
+// available variant under /sdcard/music/: "song.mp3", else
+// "song-1.mp3", "song-2.mp3", ... up to 999. Writes the chosen
+// *full* path into full_path_out. Returns false if no slot is
+// available in that range.
+#define MUSIC_FULL_DIR  "/sdcard/music"
+
+static bool find_unique_filename(const char *desired, char *full_path_out, size_t out_sz) {
+    // Try the desired name first.
+    int n = snprintf(full_path_out, out_sz, "%s/%s", MUSIC_FULL_DIR, desired);
+    if (n <= 0 || (size_t)n >= out_sz) return false;
+    struct stat st;
+    if (stat(full_path_out, &st) != 0 && errno == ENOENT) return true;
+
+    // Collision — strip ".mp3", try "<stem>-N.mp3" for N = 1..999.
+    size_t dlen = strlen(desired);
+    if (dlen < 4) return false;
+    size_t stem_len = dlen - 4;   // assume ".mp3" suffix (sanitize_filename guarantees it)
+    char stem[CONTENT_MAX_PATH_LEN];
+    if (stem_len >= sizeof(stem)) return false;
+    memcpy(stem, desired, stem_len);
+    stem[stem_len] = '\0';
+
+    for (int i = 1; i < 1000; i++) {
+        n = snprintf(full_path_out, out_sz, "%s/%s-%d.mp3", MUSIC_FULL_DIR, stem, i);
+        if (n <= 0 || (size_t)n >= out_sz) continue;
+        if (stat(full_path_out, &st) != 0 && errno == ENOENT) return true;
+    }
+    return false;
+}
+
+esp_err_t content_begin_new_track(const char *original_name,
+                                  char *full_path_out, size_t full_path_sz,
+                                  uint16_t *id_out) {
+    if (!original_name || !full_path_out || !id_out) return ESP_ERR_INVALID_ARG;
+
+    // Sanitize + resolve outside the mutex — stat() is IO, we don't
+    // want readers blocked on it.
+    char sanitized[CONTENT_MAX_NAME_LEN];
+    sanitize_filename(original_name, sanitized, sizeof(sanitized));
+
+    if (!find_unique_filename(sanitized, full_path_out, full_path_sz)) {
+        ESP_LOGE(TAG, "no free filename slot for '%s'", original_name);
+        return ESP_ERR_NO_MEM;
+    }
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_tracks = grow(s_tracks, sizeof(track_entry_t),
+                    s_track_count, &s_track_capacity);
+    if (!s_tracks) { xSemaphoreGive(s_mutex); return ESP_ERR_NO_MEM; }
+    track_entry_t *t = &s_tracks[s_track_count++];
+    memset(t, 0, sizeof(*t));
+    t->id = s_next_track_id++;
+    t->pending = true;
+    strncpy(t->path, full_path_out, sizeof(t->path) - 1);
+    *id_out = t->id;
+    xSemaphoreGive(s_mutex);
+    // NOT saved to tracks.json yet — only committed after the file is
+    // actually on disk.
+    return ESP_OK;
+}
+
+esp_err_t content_commit_new_track(uint16_t track_id) {
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    int idx = find_track_by_id_locked(track_id);
+    esp_err_t err = (idx >= 0) ? ESP_OK : ESP_ERR_NOT_FOUND;
+    if (err == ESP_OK) s_tracks[idx].pending = false;
+    xSemaphoreGive(s_mutex);
+    if (err == ESP_OK) request_save(CONTENT_COLL_TRACKS);
+    return err;
+}
+
+esp_err_t content_abort_new_track(uint16_t track_id) {
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    int idx = find_track_by_id_locked(track_id);
+    if (idx < 0) { xSemaphoreGive(s_mutex); return ESP_ERR_NOT_FOUND; }
+    // Pending entries have no metadata strings allocated but call the
+    // free helper anyway in case commit-then-abort was misused.
+    track_entry_free_strings(&s_tracks[idx]);
+    memmove(&s_tracks[idx], &s_tracks[idx + 1],
+            (s_track_count - idx - 1) * sizeof(track_entry_t));
+    s_track_count--;
+    xSemaphoreGive(s_mutex);
+    // No request_save — pending entries aren't in tracks.json.
+    return ESP_OK;
+}
+
+esp_err_t content_delete_track(uint16_t track_id) {
+    if (track_id == 0) return ESP_ERR_INVALID_ARG;
+    char path_copy[CONTENT_MAX_PATH_LEN];
+    path_copy[0] = '\0';
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    int idx = find_track_by_id_locked(track_id);
+    if (idx < 0) {
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_NOT_FOUND;
+    }
+    // Grab the path for unlink after we release the mutex.
+    strncpy(path_copy, s_tracks[idx].path, sizeof(path_copy) - 1);
+    // Free heap metadata, shift tail down.
+    track_entry_free_strings(&s_tracks[idx]);
+    memmove(&s_tracks[idx], &s_tracks[idx + 1],
+            (s_track_count - idx - 1) * sizeof(track_entry_t));
+    s_track_count--;
+    xSemaphoreGive(s_mutex);
+
+    // unlink outside the mutex — FatFs may block on flash I/O.
+    // Missing file is not an error: the index entry is gone either way.
+    if (*path_copy && unlink(path_copy) != 0 && errno != ENOENT) {
+        ESP_LOGW(TAG, "unlink(%s) errno=%d", path_copy, errno);
+    }
+
+    request_save(CONTENT_COLL_TRACKS);
+    return ESP_OK;
+}
+
+esp_err_t content_replace_playlist_tracks(uint16_t id,
+                                          const uint16_t *track_ids,
+                                          size_t count) {
+    if (count > 0 && !track_ids) return ESP_ERR_INVALID_ARG;
+
+    // Allocate + copy OUTSIDE the mutex so readers aren't blocked.
+    uint16_t *new_ids = NULL;
     if (count > 0) {
-        new_paths = calloc(count, sizeof(char *));
-        if (!new_paths) return ESP_ERR_NO_MEM;
-        for (size_t i = 0; i < count; i++) {
-            new_paths[i] = strdup(paths[i]);
-            if (!new_paths[i]) {
-                // Back out allocations made so far.
-                for (size_t j = 0; j < i; j++) free(new_paths[j]);
-                free(new_paths);
-                return ESP_ERR_NO_MEM;
-            }
-        }
+        new_ids = malloc(count * sizeof(uint16_t));
+        if (!new_ids) return ESP_ERR_NO_MEM;
+        memcpy(new_ids, track_ids, count * sizeof(uint16_t));
     }
 
     // Swap under the mutex.
@@ -876,24 +1138,16 @@ esp_err_t content_replace_playlist_tracks(uint16_t id,
     playlist_t *p = find_playlist_locked(id);
     if (!p) {
         xSemaphoreGive(s_mutex);
-        if (new_paths) {
-            for (size_t i = 0; i < count; i++) free(new_paths[i]);
-            free(new_paths);
-        }
+        free(new_ids);
         return ESP_ERR_NOT_FOUND;
     }
-    char   **old_paths    = p->track_paths;
-    uint16_t old_count    = p->track_count;
-    p->track_paths    = new_paths;
+    uint16_t *old_ids  = p->track_ids;
+    p->track_ids      = new_ids;
     p->track_count    = (uint16_t)count;
     p->track_capacity = (uint16_t)count;  // shrink the arena; next add grows again
     xSemaphoreGive(s_mutex);
 
-    // Free the old strings outside the mutex.
-    if (old_paths) {
-        for (uint16_t i = 0; i < old_count; i++) free(old_paths[i]);
-        free(old_paths);
-    }
+    free(old_ids);
 
     request_save(CONTENT_COLL_PLAYLISTS);
     return ESP_OK;

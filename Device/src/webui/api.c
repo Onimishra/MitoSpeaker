@@ -2,19 +2,25 @@
 //
 // Endpoints (registered in api_register at the bottom):
 //
-//   GET    /api/tracks               list audio files on SD
-//   PUT    /api/tracks/<path>        upload raw .mp3 bytes, atomic rename
-//   DELETE /api/tracks/<path>        remove a file
+//   GET    /api/tracks               list all tracks (id-keyed)
+//   POST   /api/tracks               upload raw .mp3 bytes; X-Filename header
+//   PATCH  /api/tracks/:id           set metadata
+//   DELETE /api/tracks/:id           remove file + index entry
 //   GET    /api/playlists            list, each with track_count + cards[]
 //   POST   /api/playlists            create
-//   GET    /api/playlists/:id        full detail (tracks, cards, config)
+//   GET    /api/playlists/:id        full detail (track ids, cards, config)
 //   PATCH  /api/playlists/:id        rename and/or update config
-//   PATCH  /api/playlists/:id/tracks replace the track list atomically
+//   PATCH  /api/playlists/:id/tracks replace track list ({"track_ids":[...]})
 //   DELETE /api/playlists/:id        delete (cascades bindings + state)
 //   GET    /api/current-card         currently-inserted card UID + binding
 //   POST   /api/cards/:uid/playlist  bind/rebind
 //   DELETE /api/cards/:uid           unbind
 //   POST   /api/exit                 leave web-management mode
+//
+// Tracks are referenced by server-assigned integer id everywhere in
+// the API. Filesystem paths are an implementation detail — the
+// indexer stores them for fopen, but they never cross the API
+// boundary in either direction.
 //
 // JSON shape rules:
 //   - snake_case keys
@@ -59,28 +65,6 @@
 #include <unistd.h>
 
 static const char *TAG = "api";
-
-// --------------------------- path normalization ---------------------------
-
-// The track indexer stores absolute paths ("/sdcard/music/foo.mp3"),
-// but the public API uses paths relative to the SD mount
-// ("music/foo.mp3") so URLs don't leak the VFS layout. These helpers
-// translate in both directions and are the ONLY place api.c should
-// touch that boundary.
-#define SD_PREFIX      "/sdcard/"
-#define SD_PREFIX_LEN  8
-
-static const char *strip_sd_prefix(const char *internal) {
-    if (internal && strncmp(internal, SD_PREFIX, SD_PREFIX_LEN) == 0) {
-        return internal + SD_PREFIX_LEN;
-    }
-    return internal ? internal : "";
-}
-
-static bool build_internal_path(char *out, size_t out_sz, const char *api_path) {
-    int n = snprintf(out, out_sz, SD_PREFIX "%s", api_path);
-    return n > 0 && (size_t)n < out_sz;
-}
 
 // --------------------------- helpers ---------------------------
 
@@ -272,23 +256,30 @@ static void add_num_or_null(cJSON *obj, const char *key, uint32_t val) {
     else     cJSON_AddNullToObject(obj, key);
 }
 
+// Shared helper: populate a cJSON object with the public fields of
+// a track (no path — that's internal). Used by GET /api/tracks and
+// the 201 response from POST /api/tracks.
+static void track_to_json(cJSON *obj, const track_info_t *t) {
+    cJSON_AddNumberToObject(obj, "id", (double)t->id);
+    add_str_or_null(obj, "title",        t->title);
+    add_str_or_null(obj, "artist",       t->artist);
+    add_str_or_null(obj, "album",        t->album);
+    add_num_or_null(obj, "track_number", t->track_number);
+    add_num_or_null(obj, "year",         t->year);
+    add_num_or_null(obj, "duration_ms",  t->duration_ms);
+    add_num_or_null(obj, "sample_rate",  t->sample_rate);
+    add_num_or_null(obj, "channels",     t->channels);
+}
+
 static esp_err_t handle_get_tracks(httpd_req_t *req) {
     cJSON *root = cJSON_CreateArray();
     if (!root) return send_json_error(req, "500 Internal Server Error", "oom");
     for (uint16_t i = 0; ; i++) {
         track_info_t t;
-        if (content_get_track(i, &t) != ESP_OK) break;
+        if (content_get_track_at(i, &t) != ESP_OK) break;
         cJSON *obj = cJSON_CreateObject();
         if (!obj) break;
-        cJSON_AddStringToObject(obj, "path", strip_sd_prefix(t.path));
-        add_str_or_null(obj, "title",        t.title);
-        add_str_or_null(obj, "artist",       t.artist);
-        add_str_or_null(obj, "album",        t.album);
-        add_num_or_null(obj, "track_number", t.track_number);
-        add_num_or_null(obj, "year",         t.year);
-        add_num_or_null(obj, "duration_ms",  t.duration_ms);
-        add_num_or_null(obj, "sample_rate",  t.sample_rate);
-        add_num_or_null(obj, "channels",     t.channels);
+        track_to_json(obj, &t);
         cJSON_AddItemToArray(root, obj);
     }
     return send_json_tree(req, root);
@@ -356,9 +347,9 @@ static esp_err_t handle_get_playlist_detail(httpd_req_t *req) {
     cJSON *tracks = cJSON_AddArrayToObject(root, "tracks");
     if (tracks) {
         for (uint16_t i = 0; i < tcount; i++) {
-            char path[CONTENT_MAX_PATH_LEN];
-            if (content_get_playlist_track(pid, i, path, sizeof(path)) == ESP_OK) {
-                cJSON_AddItemToArray(tracks, cJSON_CreateString(strip_sd_prefix(path)));
+            uint16_t track_id = 0;
+            if (content_get_playlist_track_id(pid, i, &track_id) == ESP_OK) {
+                cJSON_AddItemToArray(tracks, cJSON_CreateNumber((double)track_id));
             }
         }
     }
@@ -497,52 +488,28 @@ static esp_err_t handle_patch_playlist(httpd_req_t *req) {
     if (!body) return ESP_OK;
 
     if (is_tracks_subpath) {
-        // Expect: {"tracks": ["path/a.mp3", "path/b.mp3"]}
-        cJSON *tracks_j = cJSON_GetObjectItemCaseSensitive(body, "tracks");
-        if (!cJSON_IsArray(tracks_j)) {
+        // Expect: {"track_ids": [1, 3, 7]}
+        cJSON *tids_j = cJSON_GetObjectItemCaseSensitive(body, "track_ids");
+        if (!cJSON_IsArray(tids_j)) {
             cJSON_Delete(body);
-            return send_json_error(req, "400 Bad Request", "tracks array required");
+            return send_json_error(req, "400 Bad Request", "track_ids array required");
         }
-        size_t n = (size_t)cJSON_GetArraySize(tracks_j);
-        char **prefixed = NULL;
-        const char **paths = NULL;
+        size_t n = (size_t)cJSON_GetArraySize(tids_j);
+        uint16_t *ids = NULL;
         if (n > 0) {
-            // Two parallel arrays: `prefixed[i]` owns the heap string
-            // "/sdcard/<api_path>", and `paths[i]` points at it for the
-            // content_* API. Split so we can free the heap strings
-            // independently after the call returns (content_* strdups
-            // its own copies).
-            prefixed = calloc(n, sizeof(char *));
-            paths    = calloc(n, sizeof(const char *));
-            if (!prefixed || !paths) {
-                free(prefixed); free((void *)paths); cJSON_Delete(body);
-                return send_json_error(req, "500 Internal Server Error", "oom");
-            }
+            ids = malloc(n * sizeof(uint16_t));
+            if (!ids) { cJSON_Delete(body); return send_json_error(req, "500 Internal Server Error", "oom"); }
             for (size_t i = 0; i < n; i++) {
-                cJSON *p = cJSON_GetArrayItem(tracks_j, (int)i);
-                if (!cJSON_IsString(p) || !p->valuestring || !*p->valuestring) {
-                    for (size_t j = 0; j < i; j++) free(prefixed[j]);
-                    free(prefixed); free((void *)paths); cJSON_Delete(body);
-                    return send_json_error(req, "400 Bad Request", "track paths must be non-empty strings");
+                cJSON *e = cJSON_GetArrayItem(tids_j, (int)i);
+                if (!cJSON_IsNumber(e) || e->valueint <= 0 || e->valueint > 65535) {
+                    free(ids); cJSON_Delete(body);
+                    return send_json_error(req, "400 Bad Request", "track_ids must be positive ints");
                 }
-                // Build the internal-form path "/sdcard/<api_path>".
-                size_t need = strlen(p->valuestring) + SD_PREFIX_LEN + 1;
-                prefixed[i] = malloc(need);
-                if (!prefixed[i]) {
-                    for (size_t j = 0; j < i; j++) free(prefixed[j]);
-                    free(prefixed); free((void *)paths); cJSON_Delete(body);
-                    return send_json_error(req, "500 Internal Server Error", "oom");
-                }
-                snprintf(prefixed[i], need, SD_PREFIX "%s", p->valuestring);
-                paths[i] = prefixed[i];
+                ids[i] = (uint16_t)e->valueint;
             }
         }
-        esp_err_t err = content_replace_playlist_tracks(pid, paths, n);
-        if (prefixed) {
-            for (size_t i = 0; i < n; i++) free(prefixed[i]);
-            free(prefixed);
-        }
-        free((void *)paths);
+        esp_err_t err = content_replace_playlist_tracks(pid, ids, n);
+        free(ids);
         cJSON_Delete(body);
         if (err != ESP_OK) return send_json_error(req, "500 Internal Server Error", esp_err_to_name(err));
         httpd_resp_set_status(req, "204 No Content");
@@ -678,62 +645,6 @@ static esp_err_t handle_delete_card(httpd_req_t *req) {
 #define UPLOAD_MAX_BYTES     (50 * 1024 * 1024)   // 50 MB — DoS backstop
 #define UPLOAD_CHUNK_BYTES   4096                  // 4 KB recv/write buffer
 
-// URL-decode in place. Only %XX is handled; '+' is left literal (space
-// in form encoding is form-only, not a path convention, and our clients
-// use %20). Returns the new length.
-static size_t url_decode_inplace(char *s) {
-    char *r = s, *w = s;
-    while (*r) {
-        if (*r == '%' && isxdigit((unsigned char)r[1]) && isxdigit((unsigned char)r[2])) {
-            char hex[3] = { r[1], r[2], 0 };
-            *w++ = (char)strtol(hex, NULL, 16);
-            r += 3;
-        } else {
-            *w++ = *r++;
-        }
-    }
-    *w = '\0';
-    return (size_t)(w - s);
-}
-
-// Validate a track path: must be "music/<filename>.mp3" with no
-// directory traversal and no nested subdirs. Keeps 7c-c simple; nested
-// dirs can be relaxed later if a real user wants them.
-static bool valid_track_path(const char *path) {
-    static const char PREFIX[] = "music/";
-    size_t plen = strlen(PREFIX);
-    if (strncmp(path, PREFIX, plen) != 0) return false;
-    const char *name = path + plen;
-    if (!*name) return false;
-    // No further slashes, no ".." anywhere.
-    if (strchr(name, '/'))    return false;
-    if (strstr(name, ".."))   return false;
-    // Must end with .mp3 (case-insensitive to match what the indexer
-    // picks up).
-    size_t n = strlen(name);
-    if (n < 4 || strcasecmp(name + n - 4, ".mp3") != 0) return false;
-    // Length cap. Accounts for "/sdcard/" prefix + ".tmp" suffix
-    // we append during upload (16 chars of headroom).
-    if (strlen(path) + 16 >= CONTENT_MAX_PATH_LEN) return false;
-    return true;
-}
-
-// Extract the subpath after the given URI prefix, URL-decode, copy into
-// out. Strips trailing query string. Returns ESP_OK on success,
-// ESP_ERR_INVALID_SIZE if too long, ESP_ERR_INVALID_ARG on empty.
-static esp_err_t extract_decoded_subpath(httpd_req_t *req, const char *prefix,
-                                         char *out, size_t out_sz) {
-    const char *src = req->uri + strlen(prefix);
-    if (!*src) return ESP_ERR_INVALID_ARG;
-    const char *q = strchr(src, '?');
-    size_t len = q ? (size_t)(q - src) : strlen(src);
-    if (len >= out_sz) return ESP_ERR_INVALID_SIZE;
-    memcpy(out, src, len);
-    out[len] = '\0';
-    url_decode_inplace(out);
-    return ESP_OK;
-}
-
 // Stream request body to /sdcard path via a .tmp sibling + atomic
 // rename. Returns ESP_OK only after the final path holds the full
 // content. Any failure path unlinks the .tmp so we don't litter.
@@ -793,15 +704,12 @@ static esp_err_t stream_body_to_file(httpd_req_t *req, const char *final_path) {
     return ESP_OK;
 }
 
-static esp_err_t handle_put_track(httpd_req_t *req) {
-    char path[CONTENT_MAX_PATH_LEN];
-    esp_err_t err = extract_decoded_subpath(req, "/api/tracks/", path, sizeof(path));
-    if (err == ESP_ERR_INVALID_SIZE) return send_json_error(req, "414 URI Too Long", "path too long");
-    if (err != ESP_OK) return send_json_error(req, "400 Bad Request", "missing path");
-    if (!valid_track_path(path)) {
-        return send_json_error(req, "400 Bad Request",
-                               "path must be 'music/<name>.mp3', no '..' or subdirs");
-    }
+// POST /api/tracks — upload raw .mp3 bytes. Filename comes from the
+// `X-Filename` header (server sanitizes + resolves collisions). On
+// success returns 201 with the assigned id and the current (empty)
+// metadata; the client typically follows up with PATCH /api/tracks/:id
+// to set title/artist/album etc.
+static esp_err_t handle_post_track(httpd_req_t *req) {
     if (req->content_len <= 0) {
         return send_json_error(req, "400 Bad Request", "Content-Length required");
     }
@@ -809,27 +717,46 @@ static esp_err_t handle_put_track(httpd_req_t *req) {
         return send_json_error(req, "413 Payload Too Large", "file exceeds 50 MB");
     }
 
-    // Full SD path. Safe length: valid_track_path() already capped the
-    // logical path + the "/sdcard/" prefix.
-    char sd_path[CONTENT_MAX_PATH_LEN];
-    int n = snprintf(sd_path, sizeof(sd_path), "/sdcard/%s", path);
-    if (n <= 0 || n >= (int)sizeof(sd_path)) {
-        return send_json_error(req, "400 Bad Request", "path too long");
+    // Pull the filename from X-Filename.
+    char fname[CONTENT_MAX_NAME_LEN];
+    size_t fname_len = httpd_req_get_hdr_value_len(req, "X-Filename");
+    if (fname_len == 0 || fname_len >= sizeof(fname)) {
+        return send_json_error(req, "400 Bad Request", "X-Filename header required");
+    }
+    if (httpd_req_get_hdr_value_str(req, "X-Filename", fname, sizeof(fname)) != ESP_OK) {
+        return send_json_error(req, "400 Bad Request", "X-Filename header unreadable");
     }
 
-    ESP_LOGI(TAG, "PUT %s → %s (%d bytes)", req->uri, sd_path, req->content_len);
+    // Reserve an id + final filesystem path; content.c handles
+    // sanitization + collision avoidance.
+    char sd_path[CONTENT_MAX_PATH_LEN];
+    uint16_t new_id = 0;
+    esp_err_t err = content_begin_new_track(fname, sd_path, sizeof(sd_path), &new_id);
+    if (err != ESP_OK) {
+        return send_json_error(req, "500 Internal Server Error", esp_err_to_name(err));
+    }
+
+    ESP_LOGI(TAG, "POST /api/tracks (X-Filename=\"%s\") → id=%u, %s, %d bytes",
+             fname, new_id, sd_path, req->content_len);
+
     err = stream_body_to_file(req, sd_path);
-    if (err == ESP_ERR_NO_MEM) return send_json_error(req, "507 Insufficient Storage", "SD full");
-    if (err != ESP_OK)         return send_json_error(req, "500 Internal Server Error", "upload failed");
+    if (err != ESP_OK) {
+        content_abort_new_track(new_id);   // drop the reservation
+        if (err == ESP_ERR_NO_MEM) return send_json_error(req, "507 Insufficient Storage", "SD full");
+        return send_json_error(req, "500 Internal Server Error", "upload failed");
+    }
+    content_commit_new_track(new_id);
 
-    // Reindex so tracks.json + GET /api/tracks pick up the new file.
-    // Global reindex is overkill for a single upload but trivial to run
-    // and keeps the invariant simple; optimise later if it hurts.
-    content_reindex_tracks(NULL, NULL);
-
+    // Return the new track's (empty) metadata snapshot so the UI can
+    // immediately prompt the user for title/artist/album without a
+    // second fetch.
+    track_info_t info;
+    if (content_get_track_by_id(new_id, &info) != ESP_OK) {
+        return send_json_error(req, "500 Internal Server Error", "lookup after commit");
+    }
     cJSON *root = cJSON_CreateObject();
     if (!root) return send_json_error(req, "500 Internal Server Error", "oom");
-    cJSON_AddStringToObject(root, "path", path);
+    track_to_json(root, &info);
     cJSON_AddNumberToObject(root, "bytes", (double)req->content_len);
     httpd_resp_set_status(req, "201 Created");
     char *out = cJSON_PrintUnformatted(root);
@@ -842,29 +769,24 @@ static esp_err_t handle_put_track(httpd_req_t *req) {
     return ESP_OK;
 }
 
-// PATCH /api/tracks/<path> — metadata update. Body fields are all
+// Extract a positive uint16 id from a URL like "/api/tracks/42".
+// Returns 0 on parse failure.
+static uint16_t parse_track_id_from_uri(const char *uri) {
+    return parse_uint16_after_prefix(uri, "/api/tracks/");
+}
+
+// PATCH /api/tracks/:id — metadata update. Body fields are all
 // optional and nullable:
 //   {"title":"...", "artist":"...", "album":"...", "track_number":5, "year":2020}
-// NULL in JSON (or field omitted) leaves the existing value alone.
-// Empty string "" clears a string field.
-// Integer fields: JSON null also means "clear" (store 0 = unknown).
+// Field omitted → leave unchanged. String "" → clear. Numeric 0/null →
+// clear. Value → replace.
 static esp_err_t handle_patch_track(httpd_req_t *req) {
-    char path[CONTENT_MAX_PATH_LEN];
-    esp_err_t err = extract_decoded_subpath(req, "/api/tracks/", path, sizeof(path));
-    if (err == ESP_ERR_INVALID_SIZE) return send_json_error(req, "414 URI Too Long", "path too long");
-    if (err != ESP_OK) return send_json_error(req, "400 Bad Request", "missing path");
-    if (!valid_track_path(path)) {
-        return send_json_error(req, "400 Bad Request", "invalid path");
-    }
+    uint16_t track_id = parse_track_id_from_uri(req->uri);
+    if (track_id == 0) return send_json_error(req, "404 Not Found", "invalid track id");
 
     cJSON *body = read_json_body(req);
-    if (!body) return ESP_OK;   // error already sent
+    if (!body) return ESP_OK;
 
-    // Resolve each field to pass to content_set_track_metadata:
-    //   - string field not present in JSON         → NULL (leave alone)
-    //   - string field present as "" OR json null  → ""   (clear)
-    //   - string field present with value          → value (replace)
-    // For ints we use keep_* flags: present means overwrite (value or 0).
     const char *title  = NULL, *artist = NULL, *album = NULL;
     uint16_t track_number = 0;    bool keep_tn = true;
     uint16_t year         = 0;    bool keep_yr = true;
@@ -891,22 +813,13 @@ static esp_err_t handle_patch_track(httpd_req_t *req) {
         }
     }
 
-    // Field-length enforcement. content_set_track_metadata trusts its
-    // inputs; the API boundary is where we bound them.
     if (title  && strlen(title)  >= CONTENT_MAX_TITLE_LEN)  { cJSON_Delete(body); return send_json_error(req, "400 Bad Request", "title too long"); }
     if (artist && strlen(artist) >= CONTENT_MAX_ARTIST_LEN) { cJSON_Delete(body); return send_json_error(req, "400 Bad Request", "artist too long"); }
     if (album  && strlen(album)  >= CONTENT_MAX_ALBUM_LEN)  { cJSON_Delete(body); return send_json_error(req, "400 Bad Request", "album too long"); }
 
-    // content_set_track_metadata keys on the internal ("/sdcard/...")
-    // path form stored by the indexer.
-    char internal[CONTENT_MAX_PATH_LEN];
-    if (!build_internal_path(internal, sizeof(internal), path)) {
-        cJSON_Delete(body);
-        return send_json_error(req, "400 Bad Request", "path too long");
-    }
-    err = content_set_track_metadata(internal, title, artist, album,
-                                     track_number, keep_tn,
-                                     year,         keep_yr);
+    esp_err_t err = content_set_track_metadata(track_id, title, artist, album,
+                                               track_number, keep_tn,
+                                               year,         keep_yr);
     cJSON_Delete(body);
     if (err == ESP_ERR_NOT_FOUND) return send_json_error(req, "404 Not Found", "no such track");
     if (err != ESP_OK)            return send_json_error(req, "500 Internal Server Error", esp_err_to_name(err));
@@ -917,34 +830,14 @@ static esp_err_t handle_patch_track(httpd_req_t *req) {
 }
 
 static esp_err_t handle_delete_track(httpd_req_t *req) {
-    char path[CONTENT_MAX_PATH_LEN];
-    esp_err_t err = extract_decoded_subpath(req, "/api/tracks/", path, sizeof(path));
-    if (err == ESP_ERR_INVALID_SIZE) return send_json_error(req, "414 URI Too Long", "path too long");
-    if (err != ESP_OK) return send_json_error(req, "400 Bad Request", "missing path");
-    if (!valid_track_path(path)) {
-        return send_json_error(req, "400 Bad Request", "invalid path");
-    }
+    uint16_t track_id = parse_track_id_from_uri(req->uri);
+    if (track_id == 0) return send_json_error(req, "404 Not Found", "invalid track id");
 
-    char sd_path[CONTENT_MAX_PATH_LEN];
-    int n = snprintf(sd_path, sizeof(sd_path), "/sdcard/%s", path);
-    if (n <= 0 || n >= (int)sizeof(sd_path)) {
-        return send_json_error(req, "400 Bad Request", "path too long");
-    }
+    esp_err_t err = content_delete_track(track_id);
+    if (err == ESP_ERR_NOT_FOUND) return send_json_error(req, "404 Not Found", "no such track");
+    if (err != ESP_OK)            return send_json_error(req, "500 Internal Server Error", esp_err_to_name(err));
 
-    if (unlink(sd_path) != 0) {
-        if (errno == ENOENT) return send_json_error(req, "404 Not Found", "no such track");
-        ESP_LOGE(TAG, "unlink(%s) errno=%d", sd_path, errno);
-        return send_json_error(req, "500 Internal Server Error", "delete failed");
-    }
-    ESP_LOGI(TAG, "DELETE %s → unlinked %s", req->uri, sd_path);
-
-    // Playlists that reference this track will just have "missing
-    // file" entries until the user edits them. Playback already
-    // handles missing files; we deliberately don't auto-scrub the
-    // playlists here (could be mass-destructive if the user
-    // accidentally deletes). UI can cross-reference against
-    // /api/tracks to show which entries are now dangling.
-    content_reindex_tracks(NULL, NULL);
+    ESP_LOGI(TAG, "DELETE /api/tracks/%u → removed", track_id);
 
     httpd_resp_set_status(req, "204 No Content");
     httpd_resp_send(req, NULL, 0);
@@ -977,12 +870,12 @@ static const httpd_uri_t URI_GET_PLAYLIST_DETAIL = {
 static const httpd_uri_t URI_GET_CURRENT_CARD = {
     .uri = "/api/current-card", .method = HTTP_GET, .handler = handle_get_current_card, .user_ctx = NULL };
 
-static const httpd_uri_t URI_PUT_TRACK = {
-    .uri = "/api/tracks/*", .method = HTTP_PUT,    .handler = handle_put_track,    .user_ctx = NULL };
+static const httpd_uri_t URI_POST_TRACK = {
+    .uri = "/api/tracks",    .method = HTTP_POST,   .handler = handle_post_track,   .user_ctx = NULL };
 static const httpd_uri_t URI_PATCH_TRACK = {
-    .uri = "/api/tracks/*", .method = HTTP_PATCH,  .handler = handle_patch_track,  .user_ctx = NULL };
+    .uri = "/api/tracks/*",  .method = HTTP_PATCH,  .handler = handle_patch_track,  .user_ctx = NULL };
 static const httpd_uri_t URI_DELETE_TRACK = {
-    .uri = "/api/tracks/*", .method = HTTP_DELETE, .handler = handle_delete_track, .user_ctx = NULL };
+    .uri = "/api/tracks/*",  .method = HTTP_DELETE, .handler = handle_delete_track, .user_ctx = NULL };
 
 // Mutations
 static const httpd_uri_t URI_POST_PLAYLISTS = {
@@ -1024,7 +917,7 @@ esp_err_t api_register(httpd_handle_t server) {
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_POST_CARD_PLAYLIST));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_DELETE_CARD));
 
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_PUT_TRACK));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_POST_TRACK));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_PATCH_TRACK));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_DELETE_TRACK));
 

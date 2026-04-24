@@ -56,10 +56,16 @@ typedef struct {
     uint32_t          updated_at_unix;  // epoch seconds (best-effort)
 } playback_state_t;
 
-// Cached metadata for one audio file on the SD. Path is the canonical key
-// (case preserved as FatFs returned it). This struct is a *snapshot* the
-// accessors fill into caller-owned memory — internal storage uses heap
-// pointers so untagged tracks cost zero bytes of metadata, but the API
+// Cached metadata for one audio file on the SD. A server-assigned
+// `id` is the canonical identifier outside storage — the API, the
+// web UI, and playlists all reference tracks by id. `path` is an
+// implementation detail used by playback (fopen) and the indexer;
+// it's included in this snapshot for callers like playback that need
+// the filesystem location, but the web UI never sees it.
+//
+// This struct is a *snapshot* the accessors fill into caller-owned
+// memory — internal storage uses heap pointers for variable-length
+// metadata strings so untagged tracks cost zero bytes, but the API
 // boundary copies into fixed buffers so callers don't have to manage
 // lifetimes or take the content mutex while reading.
 //
@@ -70,7 +76,8 @@ typedef struct {
 //   - duration_ms / sample_rate / channels: 0 until a consumer (playback,
 //     decoder probe) populates them
 typedef struct {
-    char     path  [CONTENT_MAX_PATH_LEN];
+    uint16_t id;                               // server-assigned, stable
+    char     path  [CONTENT_MAX_PATH_LEN];     // filesystem (internal use)
     char     title [CONTENT_MAX_TITLE_LEN];
     char     artist[CONTENT_MAX_ARTIST_LEN];
     char     album [CONTENT_MAX_ALBUM_LEN];
@@ -116,9 +123,11 @@ esp_err_t content_get_playlist_info(uint16_t playlist_id,
                                     uint16_t *track_count_out,
                                     playlist_config_t *config_out);
 
-// Copy the path of one track in a playlist into path_out.
-esp_err_t content_get_playlist_track(uint16_t playlist_id, uint16_t track_index,
-                                     char *path_out, size_t path_sz);
+// Get the track id at a specific position in a playlist. Playlists
+// store track references as ids (not paths) so metadata / filename
+// changes don't break the reference.
+esp_err_t content_get_playlist_track_id(uint16_t playlist_id, uint16_t track_index,
+                                        uint16_t *track_id_out);
 
 // Get last-known playback state for a playlist; returns ESP_ERR_NOT_FOUND if none.
 esp_err_t content_get_playback_state(uint16_t playlist_id, playback_state_t *out);
@@ -127,10 +136,16 @@ esp_err_t content_get_playback_state(uint16_t playlist_id, playback_state_t *out
 void content_get_counts(uint16_t *playlists, uint16_t *cards,
                         uint16_t *tracks,    uint16_t *states);
 
-// Iterate the track index. Returns ESP_ERR_NOT_FOUND when `index` is past
-// the end. Intended for the web UI track listing; playback goes through
-// playlists, not this.
-esp_err_t content_get_track(uint16_t index, track_info_t *out);
+// Iterate the track index by position. Returns ESP_ERR_NOT_FOUND
+// when `index` is past the end. Intended for the web UI track
+// listing.
+esp_err_t content_get_track_at(uint16_t index, track_info_t *out);
+
+// Look up a track by id. Returns ESP_ERR_NOT_FOUND if the id doesn't
+// correspond to any known track (e.g., file was deleted). Used by
+// playback to resolve playlist entries → filesystem path, and by the
+// web UI to fetch a specific track's metadata.
+esp_err_t content_get_track_by_id(uint16_t track_id, track_info_t *out);
 
 // Iterate playlist IDs by position. Returns ESP_ERR_NOT_FOUND when past
 // the end. Used by the web UI to build a list of all playlists — caller
@@ -162,21 +177,44 @@ esp_err_t content_reindex_tracks(int *out_added, int *out_removed);
 // storage task persists the change.
 
 esp_err_t content_create_playlist(const char *name, uint16_t *id_out);
-esp_err_t content_add_track_to_playlist(uint16_t playlist_id, const char *path);
+esp_err_t content_add_track_to_playlist(uint16_t playlist_id, uint16_t track_id);
 esp_err_t content_set_playlist_config(uint16_t playlist_id, playlist_config_t cfg);
 
-// Update metadata for the track identified by `path`. Any string
+// Add a freshly-uploaded file to the track index. The server picks
+// a unique filename under /sdcard/music/ based on `original_name`
+// (sanitized; collisions resolved by auto-suffix "-1", "-2", ...).
+// On success writes the chosen full path into `full_path_out` (for
+// the caller to fopen + stream bytes into) and the assigned id into
+// `id_out`. The caller MUST call content_commit_new_track(id) after
+// successfully writing the file, OR content_abort_new_track(id) if
+// the write failed — the track entry is "pending" until committed.
+// Two-phase so a failed upload doesn't leave a dangling entry.
+esp_err_t content_begin_new_track(const char *original_name,
+                                  char *full_path_out, size_t full_path_sz,
+                                  uint16_t *id_out);
+esp_err_t content_commit_new_track(uint16_t track_id);   // file written OK
+esp_err_t content_abort_new_track(uint16_t track_id);    // write failed
+
+// Update metadata for the track identified by `track_id`. Any string
 // argument may be NULL to leave that field unchanged; pass an empty
 // string "" to clear a field. `track_number`/`year` follow the same
 // unchanged-vs-clear rule via the keep_* flags (true = ignore the
 // value, false = overwrite, including to 0 = unknown).
-// Returns ESP_ERR_NOT_FOUND if the path isn't in the track index.
-esp_err_t content_set_track_metadata(const char *path,
+// Returns ESP_ERR_NOT_FOUND if the id isn't in the track index.
+esp_err_t content_set_track_metadata(uint16_t track_id,
                                      const char *title,
                                      const char *artist,
                                      const char *album,
                                      uint16_t track_number, bool keep_track_number,
                                      uint16_t year,         bool keep_year);
+
+// Delete a track by id: unlinks the file from SD and removes the
+// entry from the index. Playlists that reference this id are left
+// alone — playback skips dangling ids the way it already does for
+// missing files; the web UI cross-references /api/tracks to flag
+// orphaned playlist rows. Returns ESP_ERR_NOT_FOUND if the id is
+// unknown.
+esp_err_t content_delete_track(uint16_t track_id);
 
 // Rename in place. Returns ESP_ERR_NOT_FOUND if the id is unknown.
 esp_err_t content_rename_playlist(uint16_t playlist_id, const char *new_name);
@@ -187,13 +225,15 @@ esp_err_t content_rename_playlist(uint16_t playlist_id, const char *new_name);
 // Returns ESP_ERR_NOT_FOUND if the id is unknown.
 esp_err_t content_delete_playlist(uint16_t playlist_id);
 
-// Replace the playlist's track list with the given array of paths.
-// Atomic: on failure the old list is retained intact. Zero-length
-// array is allowed (results in an empty playlist). Returns
-// ESP_ERR_NOT_FOUND if the id is unknown, ESP_ERR_NO_MEM if the new
-// list couldn't be allocated.
+// Replace the playlist's track list with the given array of track
+// ids. Atomic: on failure the old list is retained intact. Zero-
+// length array is allowed (results in an empty playlist). Unknown
+// ids are stored verbatim (dangling ids are treated as missing
+// tracks at playback time — same as a track whose file was deleted).
+// Returns ESP_ERR_NOT_FOUND if the playlist id is unknown,
+// ESP_ERR_NO_MEM if the new list couldn't be allocated.
 esp_err_t content_replace_playlist_tracks(uint16_t playlist_id,
-                                          const char * const *paths,
+                                          const uint16_t *track_ids,
                                           size_t count);
 
 esp_err_t content_bind_card(const uint8_t *uid, uint8_t uid_len, uint16_t playlist_id);

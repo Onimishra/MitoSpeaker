@@ -220,12 +220,26 @@ static void load_volume_from_nvs(void) {
 // The audio actor will approximate-seek if start_ms > 0 (CBR assumption;
 // imprecise for VBR MP3 but good enough for bedtime-story resume).
 static bool play_track(uint16_t index, uint32_t start_ms) {
-    char path[CONTENT_MAX_PATH_LEN];
-    esp_err_t err = content_get_playlist_track(s_playlist_id, index, path, sizeof(path));
+    // Resolve the playlist position → track id → filesystem path.
+    // Playlists store ids (stable across metadata edits and filename
+    // changes); playback here is the first place that needs the
+    // actual path to fopen.
+    uint16_t track_id = 0;
+    esp_err_t err = content_get_playlist_track_id(s_playlist_id, index, &track_id);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "playlist %u has no track %u", s_playlist_id, index);
         return false;
     }
+    track_info_t info;
+    err = content_get_track_by_id(track_id, &info);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "playlist %u references unknown track id %u — skipping",
+                 s_playlist_id, track_id);
+        return false;
+    }
+    char path[CONTENT_MAX_PATH_LEN];
+    strncpy(path, info.path, sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
 
     s_track_index = index;
     s_position_ms = start_ms;

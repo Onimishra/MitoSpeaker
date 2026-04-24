@@ -236,8 +236,8 @@ static void dev_seed_selftest_tracks_if_empty(uint16_t playlist_id) {
     int added = 0;
     track_info_t t;
     for (uint16_t i = 0; i < DEV_SEED_MAX_TRACKS; i++) {
-        if (content_get_track(i, &t) != ESP_OK) break;
-        if (content_add_track_to_playlist(playlist_id, t.path) == ESP_OK) added++;
+        if (content_get_track_at(i, &t) != ESP_OK) break;
+        if (content_add_track_to_playlist(playlist_id, t.id) == ESP_OK) added++;
     }
     if (added > 0) {
         ESP_LOGI(TAG, "self-test: dev-seeded SelfTest with %d indexed track(s)", added);
