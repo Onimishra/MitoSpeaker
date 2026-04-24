@@ -53,6 +53,21 @@ set(WEBUI_DIR     "${CMAKE_CURRENT_SOURCE_DIR}/../webui")
 set(WEBUI_SPA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../webui-src/dist")
 set(_webui_embed_script "$ENV{IDF_PATH}/tools/cmake/scripts/data_file_embed_asm.cmake")
 
+# Make CMake aware of the embedded source files so a change to any of
+# them triggers a reconfigure (which re-runs the execute_process calls
+# below and regenerates the .S blobs). Without this, the generated
+# `.S` files are only produced on the first configure; subsequent
+# `pio run` invocations silently reuse them even if the source files
+# have changed. Bit me once (Apr 2026) when the management SPA was
+# rebuilt but the firmware still embedded the previous bundle.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${WEBUI_DIR}/index.html"
+    "${WEBUI_DIR}/style.css"
+    "${WEBUI_DIR}/app.js"
+    "${WEBUI_SPA_DIR}/manage.html"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../webui-src/manage-stub.html"
+)
+
 # Captive-portal static assets.
 foreach(_blob index.html style.css app.js)
     set(_data_file "${WEBUI_DIR}/${_blob}")

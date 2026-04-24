@@ -18,3 +18,8 @@
 // Spawn the actor task + subscribe to the bus. Reads the current
 // threshold from NVS; falls back to 300 s if unset.
 esp_err_t idle_start(void);
+
+// Current idle-shutdown threshold in seconds. 0 means disabled.
+// Safe to call from any task — reads a single u32 snapshot of the
+// module's threshold value.
+uint32_t idle_get_threshold_sec(void);

@@ -290,16 +290,19 @@ Landed after 7c-c. Scope expansion the user called out: with metadata editable i
 - ✅ **Path normalization at the API boundary** — this was the bite during 7c-c bring-up. The track indexer stores absolute paths (`/sdcard/music/foo.mp3`) because playback / `fopen` need them in that form. The public API uses relative paths (`music/foo.mp3`) so URLs don't leak the VFS layout. Translation is centralized in `strip_sd_prefix` / `build_internal_path` helpers in api.c — every handler that touches a track path calls through them. Pre-existing dev-seed paths (SelfTest playlist, auto-bind) were already internal-form so no data migration needed.
 - ✅ Hardware verification (Apr 2026): upload 6 MB MP3 → 201 Created, file lands at `/sdcard/music/` and appears in `GET /api/tracks`; PATCH metadata 204, round-trips through GET with correct values; PATCH with `""` clears a field (renders `null` on read); DELETE returns 204 and file disappears from the index.
 
-### 7d — UI pages ⬜
-- ⬜ Track list with upload button.
-- ⬜ Playlist editor (reorder, add/remove tracks).
-- ⬜ Card association view (highlights current UID).
-- ⬜ Per-playlist config toggles.
-- ⬜ "Done — back to playback" button.
+### 7d — UI pages ✅ (subsumed by Phase 9)
 
-**Exit criterion:** empty SD → fully-configured working mito using only the web UI.
+Originally a plain server-rendered page on top of the Phase 7c API. Scope grew beyond what string-concat HTML could carry cleanly — see Phase 9 for the full SPA rework that delivered every bullet below and more.
 
-**Risks:** upload throughput if SD writes stall the HTTP server. Plan for an async write queue if synchronous FatFs writes don't keep up.
+- ✅ Track list with upload button.
+- ✅ Playlist editor (reorder, add/remove tracks).
+- ✅ Card association view (highlights current UID).
+- ✅ Per-playlist config toggles.
+- ✅ "Done — back to playback" button.
+
+**Exit criterion:** empty SD → fully-configured working mito using only the web UI. Met via Phase 9.
+
+**Risks:** upload throughput if SD writes stall the HTTP server. Did not materialize in practice — synchronous FatFs writes keep up with a single phone uploading over a 2.4 GHz AP.
 
 ---
 
@@ -310,6 +313,84 @@ Landed after 7c-c. Scope expansion the user called out: with metadata editable i
 - ⬜ On disconnect, `storage/` re-runs the file indexer and refreshes `tracks.json`; clean up orphan entries.
 
 **Why deferred:** the web UI is already required for playlist/card ops. MSC is pure bulk-copy convenience.
+
+---
+
+## Phase 9 — Management SPA ✅
+
+Replaces the 7d placeholder with a real single-page app. React + Vite compiled to one self-contained `manage.html` (vite-plugin-singlefile) that the firmware embeds and serves at `http://192.168.4.1/manage`. Source lives under `Device/webui-src/`; build output is committed as `Device/webui-src/dist/manage.html` and pulled into the firmware image at CMake-configure time.
+
+### 9a — Shell + views ✅
+- ✅ App shell: `AppSidebar` (nav + 3-state card-slot indicator: empty / bound / unbound) + hash-based routing + mobile drawer.
+- ✅ `LibraryView` — Playlists + Tracks tabs. Empty-state handoff to the Onboarding view.
+- ✅ `PlaylistDetail` — reorder tracks, add/remove, edit name, configure `resume_mode` / `auto_advance`, bind/unbind a card.
+- ✅ `CardsView` — pairing ribbon reacts to the currently-inserted card (empty / bound / unbound); paired cards table; "playlists waiting for a card" grid.
+- ✅ `UploadView` — four-phase flow (pick → review → upload → complete): client-side ID3 extraction via `jsmediatags`, per-file progress via XHR, per-group + per-track metadata cleanup, then create-new-playlist / add-to-existing / leave-in-library options.
+- ✅ `SettingsView` — LED brightness slider + idle-timeout selector + Exit management mode.
+- ✅ `Onboarding` — three-step first-run walkthrough (ported from the design handoff). Shown when no playlists + no tracks + not previously dismissed. Dismissal persists in `localStorage`.
+- ✅ `Farewell` — terminal screen shown after POST /api/exit fires. Card polling stops so the tab doesn't hammer a dead AP.
+
+### 9b — Dev loop ✅
+- ✅ In-memory mock (`src/mock-api.js`) dispatched via `import.meta.env.DEV` so the UI runs standalone on a laptop without joining the Mito AP. Mock is tree-shaken out of the production bundle.
+- ✅ `DevToolbar` visible only in dev mode; simulates card insert/remove and lets the dev flip between bound and unbound UIDs.
+- ✅ `VITE_UPLOAD_URL` env var routes the real XHR upload path at a configurable target (e.g. `https://httpbin.org/post`) so the production upload code can be exercised locally without a device. All other endpoints stay mocked.
+
+### 9c — Ergonomics + bugs fixed during hardware bring-up ✅
+- ✅ Inline ID3 metadata editor: pencil button on every track row in the Tracks tab opens a modal that PATCHes `/api/tracks/:id`.
+- ✅ Track delete: trash button on every track row. Server doesn't cascade into playlist entries (intentional — accidental delete shouldn't mass-destroy references); dangling ids are skipped on playback with a log line.
+- ✅ `POST /api/exit` handoff: SPA transitions to the Farewell screen on success *or* error (socket-died-mid-response is indistinguishable from 204 and both mean the AP is tearing down).
+- ✅ `on_web_mode_exited` primes playback for the currently-inserted card: FSM parks in `PB_TRACK_BOUNDARY` with the saved resume position, play button starts audio in place. Avoids the "reseat the card you never removed" UX trap after re-binding.
+- ✅ Card polling: `setInterval` → `setTimeout` recursion so a slow device response doesn't stack overlapping requests against the 13-socket HTTPD budget.
+- ✅ URL-decode percent-encoded UIDs server-side (`url_decode_inplace`) — client `encodeURIComponent(":")` was choking the server's colon-hex parser.
+- ✅ Dedup playlist track lists on PATCH (server + client) to survive legacy migrations that could append duplicates.
+- ✅ `httpd_config_t.max_uri_handlers` 16 → 24, plus explicit error checks on URI_ROOT / URI_ANY registration so silent-overflow failures (which caused 404s on `/manage` when we added the Settings endpoints) can't recur.
+- ✅ Retired the two Phase-4 dev seeds: no more `SelfTest` playlist auto-creation in `content_self_test` (function removed entirely) and no more "auto-bind unknown card to SelfTest" in `playback/`. Owners pair via the SPA now.
+
+### 9d — Build integration ✅
+- ✅ `target_add_binary_data(... manage.html ...)` in `src/CMakeLists.txt` embeds the compiled SPA; a stub is used as fallback on fresh checkouts that haven't run `npm run build`.
+- ✅ `CMAKE_CONFIGURE_DEPENDS` covers the embedded HTML/CSS/JS paths so CMake reconfigures when they change — mostly. Known PlatformIO gotcha: occasionally `.pio/build/<env>` still holds the previous `manage.html`; documented in `Device/webui-src/README.md` with the `rm -rf .pio/build/<env>` escape hatch.
+- ✅ Firmware build doesn't auto-run the JS build — two toolchains stay decoupled; if the SPA source is edited the dev has to `npm run build` themselves.
+
+**Scope deliberately cut** (inferred from design mocks but no real user need):
+- Device rename — mito doesn't have a user-facing name.
+- Per-playlist notes — no persistence path to justify the UX.
+- Per-playlist LED color override — the LED palette is a visual-identity thing, not per-playlist config.
+
+**Scope deferred to Phase 10** (ported from design that we couldn't support today): play-count / last-played fields render blank until Phase 10c.
+
+**Exit criterion:** empty SD → fully-configured working mito using only the web UI, plus iteration on SPA code without flashing. Met (verified Apr 2026 on real hardware across all five views, onboarding, farewell, upload, metadata edit, track delete, card pair/unbind, web-exit playback prime).
+
+**Risks that did not materialize:** upload throughput was fine for phone-sized transfers over 2.4 GHz; heap pressure from cJSON serialization stayed comfortable through a few dozen tracks. Revisit if someone fills the SD card.
+
+---
+
+## Phase 10 — Smaller follow-ups deferred from Phase 9 ⬜
+
+Two real things, one nice-to-have. A previous draft of this section sprawled into six items inferred from design mocks (device rename, per-playlist notes, per-playlist color override) — none of them mapped to actual user needs; cut.
+
+### 10a — Max-volume cap ⬜
+
+- ⬜ Expose a per-device max-volume cap in NVS, separate from the current volume. Slider in the web UI's Settings view.
+- ⬜ Clamp `playback.c`'s volume adjust logic to `min(current, max)`.
+
+**Why:** parent-of-toddler use case. Common ask; didn't build in Phase 6 because it wasn't MVP-blocking.
+
+### 10b — AAC / M4A decoding ⬜
+
+- ⬜ Integrate ESP-ADF's AAC decoder alongside our existing Helix MP3 decoder in `src/audio/`.
+- ⬜ Accept `.m4a` / `.aac` on upload: extend `valid_track_path` + `has_mp3_extension` + the web UI's `ACCEPTED_MIME` + the pick-phase copy.
+- ⬜ Fresh-docs check on ESP-ADF AAC decoder — different API surface from Helix MP3; need to verify the I2S writeout path stays the same.
+
+**Why:** iOS-only workflow is broken today for iTunes purchasers. Purchased iTunes Store tracks since 2009 are DRM-free AAC (`.m4a`, iTunes Plus), but our device rejects them and iOS has no reliable free path for Music-app → MP3 → Files where our uploader can see them (reviewed Apr 2026; free converters on the App Store are ad-supported with mixed reviews + server-side-upload privacy questions). Cleanest fix is to decode AAC on the device so the conversion step disappears.
+
+**Scope estimate:** medium. Helix MP3 ≈ 40 KB flash; AAC is similar order of magnitude. Audio actor's pipeline structure (probe for frame sync → decode → feed I2S) stays; only the decoder library + file-type dispatch change.
+
+### 10c — Plays / last-played telemetry (nice-to-have) ⬜
+
+- ⬜ Track a per-playlist play counter + per-card last-read timestamp.
+- ⬜ Surface in the web UI (Library tile + Cards table).
+
+**Why:** design mocked these fields; they render as blank in the UI today. Not blocking.
 
 ---
 
@@ -358,3 +439,4 @@ These don't block any phase but should be resolved by the end of the correspondi
 - *(Apr 2026)* — Phase 5: LED feedback actor. Two WS2812 strands (debug + user-facing ring on GPIO 38), state-machine with explicit priority ladder (error > web > volume > track > boot), fade engine with FADE_IN/HOLD/FADE_OUT phases, warm-yellow volume bar with 24-position mapping through a diffuser, 4-color track palette (green/blue/purple/bright-yellow), solid-red error codes with debug-LED mirror, 1 Hz heartbeat on the on-board LED. Startup errors from main.c now surface on the ring.
 - *(Apr 2026)* — Phase 5 verified on hardware. LEDs actor live with ring (GPIO 38) and debug (GPIO 48) on separate RMT channels, priority-laddered animations, NVS-backed global brightness cap (default 10 %), 0–5 % fine-grain volume ramp on LED 0, 4-colour track palette. On-board LED now silent except for a 1 s dim-green burst after all actors start. New wiring rule logged: ring must be on the ESP32's 5 V rail, not the amp's — otherwise WS2812 data-line noise makes the speaker crackle.
 - *(Apr 2026)* — Phase 6 closed (blind-verified, awaiting DFR hardware). Power actor drives PIN_POWER_KEY after a 1.5 s settle; controls + playback both gain shutdown states that drop all input during the 11 s KEY window so a card swap or stray button press can't kick off fresh playback mid-power-off. LED ring priming fills 3→5 s, fades to black once on commit, debug LED solid until cut. The DFR1026 doesn't expose battery voltage to the MCU; PIN_BATTERY_ADC (GPIO 1) reserved for a future voltage-divider-based reading. 10 s hard shutdown stays entirely in DFR hardware — no firmware counterpart.
+- *(Apr 2026)* — Phase 9 closed and Phase 7d rolled into it. Full React+Vite SPA (`Device/webui-src/`) compiled to one embedded `manage.html`, with five views + onboarding + farewell screen, in-memory mock for offline dev, and a `VITE_UPLOAD_URL` escape hatch to exercise the production upload path against httpbin. Retired the two Phase-4 dev seeds (SelfTest playlist auto-creation, auto-bind of unknown cards) now that the owner can pair through the UI. `on_web_mode_exited` primes playback for the currently-inserted card so the play button starts audio in place — no more reseat-the-card-you-never-removed UX trap. Card polling switched from `setInterval` to `setTimeout` recursion to keep one request in flight at a time. Bumped HTTPD `max_uri_handlers` 16→24 with explicit registration error checks after Settings endpoints silently overflowed the previous cap. Cut three design-inferred features with no real user need (device rename, per-playlist notes, per-playlist LED color); Phase 10 down to three items.

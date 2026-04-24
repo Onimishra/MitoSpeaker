@@ -46,10 +46,40 @@ async function request(method, path, { body, headers = {} } = {}) {
   return contentType.includes('application/json') ? res.json() : res.text();
 }
 
+// XHR-based upload so we get per-file progress events. fetch()
+// doesn't natively expose upload progress in most browsers. The
+// server's POST /api/tracks returns 201 + JSON with the new track
+// id and initial (empty) metadata.
+function realUploadWithProgress(filename, blob, onProgress, url = '/api/tracks') {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url);
+    xhr.setRequestHeader('X-Filename', filename);
+    xhr.upload.addEventListener('progress', e => {
+      if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
+    });
+    xhr.addEventListener('load', () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try { resolve(JSON.parse(xhr.responseText)); }
+        catch { resolve(null); }
+      } else {
+        let errBody = null;
+        try { errBody = JSON.parse(xhr.responseText); }
+        catch { errBody = xhr.responseText; }
+        reject(new ApiError(xhr.status, errBody));
+      }
+    });
+    xhr.addEventListener('error', () => reject(new ApiError(0, 'network error')));
+    xhr.addEventListener('abort', () => reject(new ApiError(0, 'aborted')));
+    xhr.send(blob);
+  });
+}
+
 const realApi = {
   listTracks:        ()               => request('GET',    '/api/tracks'),
   uploadTrack:       (filename, blob) => request('POST',   '/api/tracks',
                                             { body: blob, headers: { 'X-Filename': filename } }),
+  uploadTrackWithProgress: realUploadWithProgress,
   patchTrack:        (id, metadata)   => request('PATCH',  `/api/tracks/${id}`, { body: metadata }),
   deleteTrack:       (id)             => request('DELETE', `/api/tracks/${id}`),
 
@@ -66,14 +96,45 @@ const realApi = {
                                                           { body: { playlist_id: pid } }),
   unbindCard:        (uid)            => request('DELETE', `/api/cards/${encodeURIComponent(uid)}`),
 
+  getSettings:       ()               => request('GET',    '/api/settings'),
+  patchSettings:     (patch)          => request('PATCH',  '/api/settings', { body: patch }),
+
   exit:              ()               => request('POST',   '/api/exit'),
 };
 
 // --- mock wrapper (dev) ---------------------------------------------
 
+// Mock upload simulates gradual progress over ~400 ms so the progress
+// bar animates in dev. The mock's state update happens at the end,
+// matching the real server's "the track appears in the index after
+// the full upload commits".
+function mockUploadWithProgress(filename, blob, onProgress) {
+  return new Promise(async (resolve, reject) => {
+    const steps = 8;
+    for (let i = 1; i <= steps; i++) {
+      await new Promise(r => setTimeout(r, 40));
+      if (onProgress) onProgress(i / steps);
+    }
+    try { resolve(await mock.uploadTrack(filename, blob)); }
+    catch (e) { reject(e); }
+  });
+}
+
+// If VITE_UPLOAD_URL is set (e.g. https://httpbin.org/post or a
+// webhook.site URL), dev mode routes the real XHR upload path at
+// that URL instead of the mock. Lets us exercise the actual upload
+// code locally without a device — useful when debugging why uploads
+// silently fail on real hardware.
+const UPLOAD_URL = import.meta.env.VITE_UPLOAD_URL;
+
 const mockApi = {
   listTracks:        mock.listTracks,
-  uploadTrack:       mock.uploadTrack,
+  uploadTrack:       UPLOAD_URL
+    ? (filename, blob) => request('POST', UPLOAD_URL, { body: blob, headers: { 'X-Filename': filename } })
+    : mock.uploadTrack,
+  uploadTrackWithProgress: UPLOAD_URL
+    ? (filename, blob, onProgress) => realUploadWithProgress(filename, blob, onProgress, UPLOAD_URL)
+    : mockUploadWithProgress,
   patchTrack:        mock.patchTrack,
   deleteTrack:       mock.deleteTrack,
 
@@ -87,6 +148,9 @@ const mockApi = {
   currentCard:       mock.currentCardGet,
   bindCard:          mock.bindCard,
   unbindCard:        mock.unbindCard,
+
+  getSettings:       mock.getSettings,
+  patchSettings:     mock.patchSettings,
 
   exit:              mock.exit,
 };

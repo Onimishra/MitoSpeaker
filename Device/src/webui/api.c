@@ -48,6 +48,8 @@
 
 #include "bus.h"
 #include "content.h"
+#include "idle.h"
+#include "leds.h"
 #include "messages.h"
 #include "playback.h"
 
@@ -128,10 +130,30 @@ static uint16_t parse_uint16_after_prefix(const char *uri, const char *prefix) {
     return (uint16_t)v;
 }
 
+// Percent-decode in place (%XX → byte). Leaves unrecognized %
+// sequences as literal — defensive, same convention as most URI
+// parsers. Returns the new length (which is always ≤ original).
+static size_t url_decode_inplace(char *s) {
+    char *r = s, *w = s;
+    while (*r) {
+        if (*r == '%' && isxdigit((unsigned char)r[1]) && isxdigit((unsigned char)r[2])) {
+            char hex[3] = { r[1], r[2], 0 };
+            *w++ = (char)strtol(hex, NULL, 16);
+            r += 3;
+        } else {
+            *w++ = *r++;
+        }
+    }
+    *w = '\0';
+    return (size_t)(w - s);
+}
+
 // Parse a URL path segment immediately after `prefix` up to the next
 // '/', end of string, or '?' — used for non-numeric path params like
-// /api/cards/:uid/.... Writes to out (NUL-terminated, truncated at
-// out_sz-1). Returns the length copied, or 0 if prefix didn't match.
+// /api/cards/:uid/.... URL-decodes %-escapes (browsers encode ':' in
+// UIDs as %3A, so the raw path would read "27%3AE2%3A86%3A31" — we
+// hand callers "27:E2:86:31"). Writes to out NUL-terminated.
+// Returns the decoded length, or 0 if the prefix didn't match.
 static size_t extract_path_segment(const char *uri, const char *prefix,
                                    char *out, size_t out_sz) {
     size_t plen = strlen(prefix);
@@ -143,7 +165,7 @@ static size_t extract_path_segment(const char *uri, const char *prefix,
     if (len >= out_sz) len = out_sz - 1;
     memcpy(out, start, len);
     out[len] = '\0';
-    return len;
+    return url_decode_inplace(out);
 }
 
 // Parse a "AA:BB:CC:DD" style UID into raw bytes. Tolerates lowercase
@@ -496,19 +518,28 @@ static esp_err_t handle_patch_playlist(httpd_req_t *req) {
         }
         size_t n = (size_t)cJSON_GetArraySize(tids_j);
         uint16_t *ids = NULL;
+        size_t nout = 0;
         if (n > 0) {
             ids = malloc(n * sizeof(uint16_t));
             if (!ids) { cJSON_Delete(body); return send_json_error(req, "500 Internal Server Error", "oom"); }
+            // Dedup while copying: one track appears at most once in
+            // a playlist. If the client sends the same id twice, we
+            // silently collapse — the UI can't render a dup cleanly
+            // anyway (React keys), and "same track twice in a row"
+            // isn't a sensible playback model.
             for (size_t i = 0; i < n; i++) {
                 cJSON *e = cJSON_GetArrayItem(tids_j, (int)i);
                 if (!cJSON_IsNumber(e) || e->valueint <= 0 || e->valueint > 65535) {
                     free(ids); cJSON_Delete(body);
                     return send_json_error(req, "400 Bad Request", "track_ids must be positive ints");
                 }
-                ids[i] = (uint16_t)e->valueint;
+                uint16_t v = (uint16_t)e->valueint;
+                bool dup = false;
+                for (size_t k = 0; k < nout; k++) if (ids[k] == v) { dup = true; break; }
+                if (!dup) ids[nout++] = v;
             }
         }
-        esp_err_t err = content_replace_playlist_tracks(pid, ids, n);
+        esp_err_t err = content_replace_playlist_tracks(pid, ids, nout);
         free(ids);
         cJSON_Delete(body);
         if (err != ESP_OK) return send_json_error(req, "500 Internal Server Error", esp_err_to_name(err));
@@ -844,6 +875,63 @@ static esp_err_t handle_delete_track(httpd_req_t *req) {
     return ESP_OK;
 }
 
+// --------------------------- GET/PATCH /api/settings ---------------------------
+
+// Shape:
+//   GET  /api/settings   → { led_brightness_pct: 0..100, idle_timeout_sec: 0..N }
+//   PATCH /api/settings  body: { led_brightness_pct?, idle_timeout_sec? }
+//                        → 204 No Content
+// `idle_timeout_sec: 0` disables the idle watchdog entirely.
+// Missing fields on PATCH leave the current value alone.
+
+static esp_err_t handle_get_settings(httpd_req_t *req) {
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return send_json_error(req, "500 Internal Server Error", "oom");
+    cJSON_AddNumberToObject(root, "led_brightness_pct", (double)leds_get_max_brightness_percent());
+    cJSON_AddNumberToObject(root, "idle_timeout_sec",   (double)idle_get_threshold_sec());
+    return send_json_tree(req, root);
+}
+
+static esp_err_t handle_patch_settings(httpd_req_t *req) {
+    cJSON *body = read_json_body(req);
+    if (!body) return ESP_OK;
+
+    cJSON *led = cJSON_GetObjectItemCaseSensitive(body, "led_brightness_pct");
+    if (cJSON_IsNumber(led)) {
+        int v = led->valueint;
+        if (v < 0 || v > 100) {
+            cJSON_Delete(body);
+            return send_json_error(req, "400 Bad Request", "led_brightness_pct must be 0..100");
+        }
+        msg_t m = { .kind = MSG_LED_SET_MAX_BRIGHTNESS };
+        m.payload.volume.level = (uint8_t)v;
+        bus_publish(&m);
+    } else if (led && !cJSON_IsNull(led)) {
+        cJSON_Delete(body);
+        return send_json_error(req, "400 Bad Request", "led_brightness_pct must be a number");
+    }
+
+    cJSON *idle = cJSON_GetObjectItemCaseSensitive(body, "idle_timeout_sec");
+    if (cJSON_IsNumber(idle)) {
+        int v = idle->valueint;
+        if (v < 0 || v > 65535) {
+            cJSON_Delete(body);
+            return send_json_error(req, "400 Bad Request", "idle_timeout_sec must be 0..65535");
+        }
+        msg_t m = { .kind = MSG_IDLE_SET_THRESHOLD };
+        m.payload.setting.value = (uint16_t)v;
+        bus_publish(&m);
+    } else if (idle && !cJSON_IsNull(idle)) {
+        cJSON_Delete(body);
+        return send_json_error(req, "400 Bad Request", "idle_timeout_sec must be a number");
+    }
+
+    cJSON_Delete(body);
+    httpd_resp_set_status(req, "204 No Content");
+    httpd_resp_send(req, NULL, 0);
+    return ESP_OK;
+}
+
 // --------------------------- POST /api/exit ---------------------------
 
 static esp_err_t handle_post_exit(httpd_req_t *req) {
@@ -891,6 +979,12 @@ static const httpd_uri_t URI_POST_CARD_PLAYLIST = {
 static const httpd_uri_t URI_DELETE_CARD = {
     .uri = "/api/cards/*", .method = HTTP_DELETE, .handler = handle_delete_card, .user_ctx = NULL };
 
+// Settings
+static const httpd_uri_t URI_GET_SETTINGS = {
+    .uri = "/api/settings", .method = HTTP_GET,   .handler = handle_get_settings,   .user_ctx = NULL };
+static const httpd_uri_t URI_PATCH_SETTINGS = {
+    .uri = "/api/settings", .method = HTTP_PATCH, .handler = handle_patch_settings, .user_ctx = NULL };
+
 // Actions
 static const httpd_uri_t URI_POST_EXIT = {
     .uri = "/api/exit", .method = HTTP_POST, .handler = handle_post_exit, .user_ctx = NULL };
@@ -920,6 +1014,9 @@ esp_err_t api_register(httpd_handle_t server) {
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_POST_TRACK));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_PATCH_TRACK));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_DELETE_TRACK));
+
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_GET_SETTINGS));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_PATCH_SETTINGS));
 
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_POST_EXIT));
     return ESP_OK;

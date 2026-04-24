@@ -46,6 +46,38 @@ against the real device.
 
 When you're happy with the changes, `npm run build` + reflash.
 
+### Exercising the real upload code path locally
+
+`npm run dev` routes everything through the mock, which means the
+real XHR upload code in `api.js` never runs on your laptop. To
+debug actual upload behavior without flashing, set
+`VITE_UPLOAD_URL` to any CORS-open endpoint:
+
+```sh
+VITE_UPLOAD_URL=https://httpbin.org/post npm run dev
+```
+
+Only `POST /api/tracks` is redirected — every other call still
+hits the mock, so the UI stays functional. httpbin echoes headers
++ size and returns 201-ish, which exercises the `load` handler.
+For a target where you can watch requests land, use a fresh
+`webhook.site` URL instead.
+
+### Firmware rebuild doesn't pick up SPA changes
+
+Known PlatformIO quirk: editing files under `src/` and running
+`npm run build` produces a fresh `dist/manage.html`, but the next
+`pio run` sometimes still embeds the previous version. The CMake
+`CMAKE_CONFIGURE_DEPENDS` hook catches most cases but not all.
+If `/manage` on the device shows stale content after a reflash:
+
+```sh
+rm -rf Device/.pio/build/esp32-s3-devkitc-1
+pio run
+```
+
+Rebuilds from scratch and picks up the new `manage.html`.
+
 ## Layout
 
 - `manage.html` — the HTML entry point. Vite's single-file plugin

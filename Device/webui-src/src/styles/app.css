@@ -1,0 +1,146 @@
+/* ============================================================
+   app.css — shell layout + responsive rules.
+   Imported from main.jsx after the design foundations (colors,
+   paper, components) so it can reference their CSS custom props
+   and override their layout defaults.
+   ============================================================ */
+
+body { margin: 0; background: var(--paper-0); }
+
+.app { display: flex; min-height: 100vh; }
+.main { flex: 1; min-width: 0; overflow-x: hidden; }
+
+/* -------- mobile / tablet breakpoint -------- */
+@media (max-width: 840px) {
+  /* Sidebar collapses into an off-canvas drawer. Menu button in the
+     Topbar opens it; `.sidebar-backdrop` is a tap-anywhere close. */
+  .sidebar {
+    position: fixed !important;
+    top: 0; left: 0;
+    z-index: 60;
+    width: 280px !important;
+    height: 100vh;
+    transform: translateX(-100%);
+    transition: transform 200ms cubic-bezier(0.2, 0, 0, 1);
+    box-shadow: none;
+  }
+  .sidebar.is-open {
+    transform: translateX(0);
+    box-shadow: 6px 0 0 var(--ink-0), 0 0 0 9999px rgba(30, 26, 22, 0.35);
+  }
+  .sidebar-backdrop {
+    position: fixed; inset: 0;
+    background: transparent; z-index: 55;
+  }
+
+  /* Topbar: stack content above actions so the action row doesn't
+     squeeze the title into a narrow column. Tightened vertical
+     rhythm — the wrapped action row is its own band rather than
+     something that feels "appended" to the header. */
+  .topbar__menu    { display: inline-flex !important; }
+  .sidebar__close  { display: inline-flex !important; }
+  .topbar          { padding: 12px 16px 10px !important; flex-wrap: wrap !important; gap: 10px !important; }
+  .topbar h2       { font-size: 20px !important; }
+  .topbar .caption { margin-top: 4px !important; }
+  .topbar__content { flex: 1 1 100% !important; }
+  .topbar__actions {
+    width: 100%;
+    justify-content: flex-start !important;
+    margin-top: 8px;
+  }
+
+  /* Content padding: nudge inner sections tighter on narrow widths. */
+  .main h2 { text-wrap: balance; }
+
+  /* Dev toolbar: smaller + full-width on phones. */
+  .dev-toolbar {
+    bottom: 8px !important; right: 8px !important; left: 8px !important;
+    padding: 8px 10px !important;
+    font-size: 10px !important;
+    justify-content: space-between;
+  }
+
+  /* PlaylistDetail: two-column layout collapses to stack. The NFC
+     card hero on top is narrow so it doesn't eat half the viewport
+     height — 5:7 aspect ratio means a 200px-wide card is 280px tall,
+     still hero-sized but not overwhelming on a phone. */
+  .detail-grid {
+    grid-template-columns: 1fr !important;
+    gap: 20px !important;
+    padding: 20px 16px 80px !important;
+  }
+  .detail-grid > div:first-child {
+    max-width: 220px;
+    margin: 0 auto;
+  }
+  /* The nfc-card itself sizes to its container, so capping the
+     container width caps the card. */
+  .detail-grid .nfc-card { max-width: 100%; }
+
+  /* Tracklist row: drop the artist column, tighten the grid so the
+     title gets breathing room at 360px. */
+  .tracklist-row {
+    grid-template-columns: 28px 1fr 50px 24px !important;
+    gap: 8px !important;
+    padding: 10px 12px !important;
+  }
+  .tracklist-row > .col-artist { display: none !important; }
+
+  /* Playlists grid: tighter tiles for phone widths. */
+  .playlists-grid {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)) !important;
+    gap: 16px !important;
+  }
+
+  /* Cards view's "Playlists waiting for a card" grid: two tiles per
+     row at phone widths. The NFC cards are 5:7, so one-per-row would
+     be half the viewport height — too much. */
+  .cards-unpaired-grid {
+    grid-template-columns: repeat(2, 1fr) !important;
+    gap: 14px !important;
+  }
+
+  /* Cards table: the 3-column grid degrades to a stacked card per row. */
+  .cards-table,
+  .cards-table__row { display: block !important; }
+  .cards-table__head { display: none !important; }
+  .cards-table__row {
+    padding: 12px 16px !important;
+    border-bottom: 1px solid var(--border);
+  }
+  .cards-table__row > span:nth-child(1) { display: block; margin-bottom: 4px; }
+  .cards-table__row > span:nth-child(2) { display: flex !important; margin-bottom: 4px; }
+  .cards-table__row > button { float: right; margin-top: -32px; }
+
+  /* Pairing ribbon: stack the chip + copy + assign grid. */
+  .pairing-ribbon {
+    flex-direction: column !important;
+    align-items: flex-start !important;
+    gap: 16px !important;
+    padding: 20px !important;
+  }
+
+  /* TrackPicker modal: full-bleed on phones. */
+  .trackpicker-dialog {
+    max-width: none !important;
+    max-height: 100vh !important;
+    height: 100vh;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+  }
+
+  /* Onboarding: stack text above illo on phones. Illustration
+     gets a ceiling height so it doesn't dominate the viewport. */
+  .onboarding-wrap  { padding: 16px !important; }
+  .onboarding-split {
+    grid-template-columns: 1fr !important;
+    min-height: 0 !important;
+  }
+  .onboarding-illo {
+    border-left: none !important;
+    border-top: 1px solid var(--border) !important;
+    padding: 24px !important;
+  }
+  .onboarding-illo svg { width: 160px !important; height: 160px !important; }
+  .onboarding-card h1  { font-size: 30px !important; }
+}

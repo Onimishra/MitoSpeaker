@@ -124,13 +124,6 @@ static void format_uid_colon(const uint8_t *uid, uint8_t len, char *out, size_t 
     }
 }
 
-static void format_uid_hex(const uint8_t *uid, uint8_t len, char *out, size_t sz) {
-    size_t off = 0;
-    for (uint8_t i = 0; i < len && off + 2 < sz; i++) {
-        off += snprintf(out + off, sz - off, "%02X", uid[i]);
-    }
-}
-
 // --------------------------- volume ---------------------------
 
 static void publish_volume(void) {
@@ -281,25 +274,44 @@ static void stop_audio_and_clear(void) {
 
 // --------------------------- card handling ---------------------------
 
-// Dev convenience: on first unknown card insert, auto-bind it to the
-// SelfTest playlist so testing doesn't require manually editing cards.json.
-// Key it off the SelfTest sentinel UID (FF:FF:FF:FF) so we discover the
-// SelfTest playlist id without hardcoding. Remove when Phase 7 web UI lands.
-#define DEV_AUTO_BIND_UNKNOWN_CARDS   1
-#if DEV_AUTO_BIND_UNKNOWN_CARDS
-static uint16_t dev_try_auto_bind(const uint8_t *uid, uint8_t len) {
-    static const uint8_t SELFTEST_UID[]   = { 0xFF, 0xFF, 0xFF, 0xFF };
-    uint16_t selftest_id = content_playlist_for_card(SELFTEST_UID, 4);
-    if (selftest_id == CONTENT_INVALID_ID) return CONTENT_INVALID_ID;
+// Resolve the currently-inserted card's playlist and hydrate playback
+// state (s_playlist_id, s_track_count, s_config, s_track_index,
+// s_position_ms) per the playlist's resume_mode. Does NOT start audio
+// — callers decide whether to play now (on_card_inserted) or prime
+// playback and wait for the user to press play (on_web_mode_exited).
+//
+// Returns true on success. False on: no card, no binding, missing
+// playlist, or empty playlist — state is left untouched in those
+// cases so the caller can fall through to its "nothing to do" path.
+static bool load_state_for_current_card(void) {
+    if (s_card_len == 0) return false;
 
-    if (content_bind_card(uid, len, selftest_id) != ESP_OK) return CONTENT_INVALID_ID;
+    uint16_t pid = content_playlist_for_card(s_card_uid, s_card_len);
+    if (pid == CONTENT_INVALID_ID) return false;
 
-    char uid_str[CONTENT_MAX_UID_LEN * 3] = {0};
-    format_uid_colon(uid, len, uid_str, sizeof(uid_str));
-    ESP_LOGI(TAG, "dev auto-bind: %s -> playlist %u (SelfTest)", uid_str, selftest_id);
-    return selftest_id;
+    uint16_t track_count = 0;
+    playlist_config_t config;
+    if (content_get_playlist_info(pid, NULL, 0, &track_count, &config) != ESP_OK) return false;
+    if (track_count == 0) return false;
+
+    uint16_t start_track = 0;
+    uint32_t start_ms    = 0;
+    if (config.resume_mode != RESUME_MODE_PLAYLIST_START) {
+        playback_state_t st;
+        if (content_get_playback_state(pid, &st) == ESP_OK &&
+            st.track_index < track_count) {
+            start_track = st.track_index;
+            if (config.resume_mode == RESUME_MODE_POSITION) start_ms = st.position_ms;
+        }
+    }
+
+    s_playlist_id = pid;
+    s_track_count = track_count;
+    s_config      = config;
+    s_track_index = start_track;
+    s_position_ms = start_ms;
+    return true;
 }
-#endif
 
 static void on_card_inserted(const msg_t *m) {
     uint8_t len = m->payload.card.len;
@@ -327,56 +339,25 @@ static void on_card_inserted(const msg_t *m) {
     char uid_str[CONTENT_MAX_UID_LEN * 3] = {0};
     format_uid_colon(s_card_uid, s_card_len, uid_str, sizeof(uid_str));
 
-    uint16_t pid = content_playlist_for_card(s_card_uid, s_card_len);
-
-#if DEV_AUTO_BIND_UNKNOWN_CARDS
-    if (pid == CONTENT_INVALID_ID) {
-        pid = dev_try_auto_bind(s_card_uid, s_card_len);
-    }
-#endif
-
-    if (pid == CONTENT_INVALID_ID) {
-        char hex[CONTENT_MAX_UID_LEN * 2 + 1] = {0};
-        format_uid_hex(s_card_uid, s_card_len, hex, sizeof(hex));
-        ESP_LOGI(TAG, "card %s has no binding", uid_str);
-        ESP_LOGI(TAG, "  hint: edit /sdcard/mito/cards.json to add:");
-        ESP_LOGI(TAG, "    {\"uid\":\"%s\",\"playlist_id\":<id>}", hex);
-        return;
-    }
-
-    if (content_get_playlist_info(pid, NULL, 0, &s_track_count, &s_config) != ESP_OK) {
-        ESP_LOGE(TAG, "playlist %u info error", pid);
-        return;
-    }
-    if (s_track_count == 0) {
-        ESP_LOGW(TAG, "playlist %u has no tracks", pid);
-        return;
-    }
-
-    s_playlist_id = pid;
-
-    // Decide starting track + position based on resume_mode.
-    uint16_t start_track = 0;
-    uint32_t start_ms    = 0;
-    if (s_config.resume_mode != RESUME_MODE_PLAYLIST_START) {
-        playback_state_t st;
-        if (content_get_playback_state(pid, &st) == ESP_OK &&
-            st.track_index < s_track_count) {
-            start_track = st.track_index;
-            if (s_config.resume_mode == RESUME_MODE_POSITION) {
-                start_ms = st.position_ms;
-            }
+    if (!load_state_for_current_card()) {
+        // No binding, missing playlist, or empty playlist. Log enough
+        // to distinguish the "please pair me" case from data issues.
+        if (content_playlist_for_card(s_card_uid, s_card_len) == CONTENT_INVALID_ID) {
+            ESP_LOGI(TAG, "card %s has no binding — pair it in web mode", uid_str);
+        } else {
+            ESP_LOGW(TAG, "card %s binds to a playlist we can't play (missing or empty)", uid_str);
         }
+        return;
     }
 
     char name[CONTENT_MAX_NAME_LEN] = {0};
-    content_get_playlist_info(pid, name, sizeof(name), NULL, NULL);
+    content_get_playlist_info(s_playlist_id, name, sizeof(name), NULL, NULL);
     ESP_LOGI(TAG, "card %s -> playlist %u (%s), starting at %u/%u @ %u ms",
-             uid_str, pid, name, start_track + 1, s_track_count, (unsigned)start_ms);
+             uid_str, s_playlist_id, name, s_track_index + 1, s_track_count, (unsigned)s_position_ms);
 
     // Make sure the audio actor has our current volume before we play.
     publish_volume();
-    play_track(start_track, start_ms);
+    play_track(s_track_index, s_position_ms);
 }
 
 static void on_card_removed(void) {
@@ -467,8 +448,12 @@ static void on_play_pause_pressed(void) {
             break;
         }
         case PB_TRACK_BOUNDARY:
-            // Start the pending track.
-            play_track(s_track_index, 0);
+            // Start the pending track. s_position_ms is normally 0 here
+            // (set by on_track_ended when parking at a boundary with
+            // auto_advance off); non-zero when web-mode-exit primed
+            // playback with a saved resume position.
+            publish_volume();
+            play_track(s_track_index, s_position_ms);
             break;
         case PB_SHUTTING_DOWN:
             // Unreachable — the task loop drains any incoming messages
@@ -532,11 +517,20 @@ static void on_web_mode_entered(void) {
 }
 
 static void on_web_mode_exited(void) {
-    ESP_LOGI(TAG, "web mode exited — unlocking input");
     s_web_mode_active = false;
-    // Don't auto-resume. The owner may have just re-bound the currently
-    // inserted card to a new playlist; they'll lift and re-seat the card
-    // (or tap play) to kick playback off with the new binding.
+
+    // If a card is still inserted, prime playback with its (possibly
+    // freshly re-bound) playlist so the user can just press play —
+    // reseating a card that's already in the slot would be a weird UX.
+    // We park in PB_TRACK_BOUNDARY: playlist + cursor are loaded, the
+    // play handler starts audio at (s_track_index, s_position_ms).
+    if (load_state_for_current_card()) {
+        set_state(PB_TRACK_BOUNDARY);
+        ESP_LOGI(TAG, "web mode exited — playlist %u primed at %u/%u @ %u ms; press play",
+                 s_playlist_id, s_track_index + 1, s_track_count, (unsigned)s_position_ms);
+    } else {
+        ESP_LOGI(TAG, "web mode exited — no primed card");
+    }
 }
 
 static void on_track_ended(void) {

@@ -698,6 +698,12 @@ static void load_max_brightness_from_nvs(void) {
     nvs_close(h);
 }
 
+uint8_t leds_get_max_brightness_percent(void) {
+    // Single u8 read; atomic. Even if it races with a concurrent
+    // write we get one clean value either way.
+    return s_max_brightness_percent;
+}
+
 esp_err_t leds_start(void) {
     s_queue = xQueueCreate(LEDS_QUEUE_DEPTH, sizeof(msg_t));
     if (!s_queue) return ESP_ERR_NO_MEM;

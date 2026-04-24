@@ -126,6 +126,7 @@ static void resume_after_web(void) {
 // Called every IDLE_POLL_MS. Advances state based on elapsed time.
 static void check_idle(void) {
     if (s_state == IDLE_SUSPENDED || s_state == IDLE_TRIGGERED) return;
+    if (s_threshold_ms == 0) return;   // disabled — never auto-shutdown
 
     TickType_t now = xTaskGetTickCount();
     uint32_t elapsed_ms = (uint32_t)((now - s_last_activity) * portTICK_PERIOD_MS);
@@ -168,12 +169,47 @@ static void idle_task(void *arg) {
                     resume_after_web();
                     break;
 
+                case MSG_IDLE_SET_THRESHOLD: {
+                    // Clamp: 0 disables the watchdog entirely, else
+                    // at least 10 s (shorter than that is almost
+                    // certainly a mistake — the user would never get
+                    // anything done before it fired). Persist to NVS
+                    // + log so the change survives reboot.
+                    uint32_t secs = msg.payload.setting.value;
+                    if (secs != 0 && secs < 10) secs = 10;
+                    s_threshold_ms = secs * 1000;
+                    s_last_activity = xTaskGetTickCount();
+                    if (s_state == IDLE_TRIGGERED || s_state == IDLE_PRIMING) {
+                        s_state = IDLE_ENABLED;
+                    }
+                    nvs_handle_t h;
+                    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+                        nvs_set_u32(h, NVS_KEY_IDLE_SEC, secs);
+                        nvs_commit(h);
+                        nvs_close(h);
+                    }
+                    ESP_LOGI(TAG, "idle threshold updated: %u s%s",
+                             (unsigned)secs, secs == 0 ? " (disabled)" : "");
+                    break;
+                }
+
                 default:
                     break;
             }
         }
         check_idle();
     }
+}
+
+// --------------------------- public queries ---------------------------
+
+uint32_t idle_get_threshold_sec(void) {
+    // s_threshold_ms is mutated only from the idle task; a plain read
+    // here races a u32 store on another core. The read/write pattern
+    // for u32 on the ESP32-S3 is atomic at the instruction level (the
+    // bus is 32-bit), so we get either the old or new value, never a
+    // torn one. Good enough for a settings readback.
+    return s_threshold_ms / 1000;
 }
 
 // --------------------------- public start ---------------------------
@@ -199,6 +235,7 @@ esp_err_t idle_start(void) {
     bus_subscribe(MSG_RFID_CARD_REMOVED,    s_queue);
     bus_subscribe(MSG_WEB_MODE_ENTERED,     s_queue);
     bus_subscribe(MSG_WEB_MODE_EXITED,      s_queue);
+    bus_subscribe(MSG_IDLE_SET_THRESHOLD,   s_queue);
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         idle_task, "idle_task", IDLE_TASK_STACK, NULL,

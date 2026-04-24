@@ -757,6 +757,14 @@ esp_err_t content_add_track_to_playlist(uint16_t id, uint16_t track_id) {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     playlist_t *p = find_playlist_locked(id);
     if (!p) { xSemaphoreGive(s_mutex); return ESP_ERR_NOT_FOUND; }
+    // Skip if already in the playlist — one-track-one-playlist-slot
+    // invariant. Mirrors the dedup in content_replace_playlist_tracks.
+    for (uint16_t i = 0; i < p->track_count; i++) {
+        if (p->track_ids[i] == track_id) {
+            xSemaphoreGive(s_mutex);
+            return ESP_OK;
+        }
+    }
     // See load_playlists() — uint16_t capacity can't be the target of a
     // size_t write. Bridge through a local.
     size_t cap = p->track_capacity;
@@ -1126,11 +1134,22 @@ esp_err_t content_replace_playlist_tracks(uint16_t id,
     if (count > 0 && !track_ids) return ESP_ERR_INVALID_ARG;
 
     // Allocate + copy OUTSIDE the mutex so readers aren't blocked.
+    // Also dedup while copying: a playlist should never have the
+    // same track listed twice. If it did in a legacy playlists.json
+    // (e.g. from a dev seed that re-appended an existing path), we
+    // collapse the duplicates on the next write. O(n²) but n is tiny.
     uint16_t *new_ids = NULL;
+    size_t actual = 0;
     if (count > 0) {
         new_ids = malloc(count * sizeof(uint16_t));
         if (!new_ids) return ESP_ERR_NO_MEM;
-        memcpy(new_ids, track_ids, count * sizeof(uint16_t));
+        for (size_t i = 0; i < count; i++) {
+            uint16_t v = track_ids[i];
+            if (v == 0) continue;
+            bool dup = false;
+            for (size_t k = 0; k < actual; k++) if (new_ids[k] == v) { dup = true; break; }
+            if (!dup) new_ids[actual++] = v;
+        }
     }
 
     // Swap under the mutex.
@@ -1143,8 +1162,8 @@ esp_err_t content_replace_playlist_tracks(uint16_t id,
     }
     uint16_t *old_ids  = p->track_ids;
     p->track_ids      = new_ids;
-    p->track_count    = (uint16_t)count;
-    p->track_capacity = (uint16_t)count;  // shrink the arena; next add grows again
+    p->track_count    = (uint16_t)actual;
+    p->track_capacity = (uint16_t)actual;  // shrink the arena; next add grows again
     xSemaphoreGive(s_mutex);
 
     free(old_ids);

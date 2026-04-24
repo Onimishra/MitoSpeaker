@@ -58,7 +58,8 @@ typedef enum {
     MSG_WEB_MODE_EXIT_REQUEST,  // POST /api/exit publishes this — webui/ tears down the AP
     MSG_SHUTDOWN_GRACEFUL,
     MSG_SYSTEM_READY,        // published by main.c after every actor has started; triggers the debug-LED green burst
-    MSG_IDLE_TIMEOUT,        // published by idle/ at 5-min-no-activity — triggers graceful shutdown (equivalent to MSG_ENC_HELD_5S)
+    MSG_IDLE_TIMEOUT,        // published by idle/ at N-sec-no-activity — triggers graceful shutdown (equivalent to MSG_ENC_HELD_5S)
+    MSG_IDLE_SET_THRESHOLD,  // request to change idle-shutdown threshold at runtime; payload.setting.value = seconds (0 = disable)
 
     // ---- storage ----
     MSG_STATE_SAVE_REQUEST,
@@ -90,5 +91,8 @@ typedef struct {
 
         // leds (error code 1..12, displayed as N red LEDs on the ring)
         struct { uint8_t code; }                            error;
+
+        // runtime settings: generic u16 parameter (idle threshold seconds etc.)
+        struct { uint16_t value; }                          setting;
     } payload;
 } msg_t;

@@ -81,6 +81,13 @@ let playlists = [
 // development to exercise the "card detected" UX.
 let currentCard = { uid: null, playlist_id: null };
 
+// Device settings. Matches GET/PATCH /api/settings shape on the real
+// server. `idle_timeout_sec: 0` means the idle watchdog is disabled.
+let settings = {
+  led_brightness_pct: 100,
+  idle_timeout_sec:   300,
+};
+
 // ---------- Simulated latency -----------------------------------------
 
 // Tiny artificial delay so transitions / loading states are visible
@@ -269,6 +276,28 @@ export async function unbindCard(uid) {
   stripCardFromAllPlaylists(uid);
   if (currentCard.uid === uid) {
     currentCard = { ...currentCard, playlist_id: null };
+  }
+  return null;
+}
+
+// Settings -------------------------------------------------------
+
+export async function getSettings() {
+  await delay();
+  return { ...settings };
+}
+export async function patchSettings(patch) {
+  await delay();
+  if (patch.led_brightness_pct != null) {
+    const v = Number(patch.led_brightness_pct);
+    if (v < 0 || v > 100) throw new ApiError(400, { error: 'led_brightness_pct must be 0..100' });
+    settings.led_brightness_pct = v;
+  }
+  if (patch.idle_timeout_sec != null) {
+    const v = Number(patch.idle_timeout_sec);
+    if (v < 0 || v > 65535) throw new ApiError(400, { error: 'idle_timeout_sec must be 0..65535' });
+    // Mirror the server clamp: 0 (disabled) or ≥10 seconds.
+    settings.idle_timeout_sec = (v === 0) ? 0 : Math.max(10, v);
   }
   return null;
 }

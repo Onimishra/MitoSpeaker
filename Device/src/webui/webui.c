@@ -302,10 +302,14 @@ static esp_err_t bring_up_server(void) {
     // when a new one arrives instead of refusing it.
     config.lru_purge_enable  = true;
     config.max_open_sockets  = 13;   // httpd hard-caps at LWIP_MAX_SOCKETS - 3
-    // Default is 8 handlers; we register the two static routes (/, /*)
-    // plus 10 API routes (7c-a read + 7c-b mutation). Bump with a bit
-    // of headroom for 7c-c track upload/delete.
-    config.max_uri_handlers  = 16;
+    // Default is 8 handlers; we're now well past that: static routes
+    // (/, /*, /manage) + 15 API routes (read, mutate, upload, settings,
+    // exit). Set with room for Phase 10 additions. Exceeding this
+    // cap causes silent registration failures — the last-registered
+    // URIs drop off, which in our case is the wildcard `/*` fallback
+    // and the captive-portal catch-all stops working. Bit me once
+    // (Apr 2026) when Settings endpoints pushed us over 16.
+    config.max_uri_handlers  = 24;
 
     esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) return err;
@@ -322,8 +326,15 @@ static esp_err_t bring_up_server(void) {
         s_server = NULL;
         return api_err;
     }
-    httpd_register_uri_handler(s_server, &URI_ROOT);
-    httpd_register_uri_handler(s_server, &URI_ANY);
+    esp_err_t r1 = httpd_register_uri_handler(s_server, &URI_ROOT);
+    esp_err_t r2 = httpd_register_uri_handler(s_server, &URI_ANY);
+    if (r1 != ESP_OK || r2 != ESP_OK) {
+        ESP_LOGE(TAG, "static-route register failed (root=%s any=%s) — bump max_uri_handlers",
+                 esp_err_to_name(r1), esp_err_to_name(r2));
+        httpd_stop(s_server);
+        s_server = NULL;
+        return ESP_FAIL;
+    }
 
     ESP_LOGI(TAG, "HTTP server up on port 80 (wildcard handler, %u static assets)",
              (unsigned)STATIC_ASSET_COUNT);

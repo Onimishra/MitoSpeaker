@@ -1,93 +1,235 @@
-// App.jsx — Mito management SPA shell.
-//
-// Phase 9 MVP: proves the Vite+React+singlefile pipeline. Fetches
-// playlists on mount to confirm the /api/* proxy (dev) and embedded
-// serve (device) both work. Subsequent turns fill in the design
-// views (Library / Cards / Upload / Settings / Onboarding) against
-// this shell.
+// App.jsx — top-level shell. Owns the shared state (playlists,
+// tracks, currentCard), hash-based routing, and mobile-drawer state.
+// Views are stateless consumers — they receive data + mutation
+// callbacks as props.
 
-import { useEffect, useState } from 'react';
-import { api, ApiError } from './api.js';
+import { useCallback, useEffect, useState } from 'react';
+import { api, ApiError, devMock } from './api.js';
+
+import { AppSidebar }   from './components/AppSidebar.jsx';
+import { DevToolbar }   from './components/DevToolbar.jsx';
+
+import { LibraryView }    from './views/LibraryView.jsx';
+import { PlaylistDetail } from './views/PlaylistDetail.jsx';
+import { CardsView }      from './views/CardsView.jsx';
+import { UploadView }     from './views/UploadView.jsx';
+import { SettingsView }   from './views/SettingsView.jsx';
+import { Onboarding }     from './views/Onboarding.jsx';
+import { Farewell }       from './views/Farewell.jsx';
+
+// localStorage key for the first-run flag. Set once the user clicks
+// Skip or Open Mito on the onboarding flow; never cleared from code.
+// Owners can reset it from the browser dev tools if they want the
+// intro back.
+const ONBOARDED_KEY = 'mito.onboarded';
+
+// --------- hash routing ------------------------------------------------
+
+// URL shape: `#/library`, `#/cards`, `#/upload`, `#/settings`, and
+// sub-routes like `#/library/playlist/42` that later views will read.
+// Everything lives in the hash because the single-file bundle doesn't
+// have server-side routing — any path that's not `/manage` is a 404
+// on the device.
+
+const DEFAULT_VIEW = 'library';
+const KNOWN_VIEWS  = new Set(['library', 'cards', 'upload', 'settings']);
+
+function parseHash(hash) {
+  // "#/library/playlist/42" → { view: "library", rest: ["playlist","42"] }
+  const raw = (hash || '').replace(/^#\/?/, '');
+  if (!raw) return { view: DEFAULT_VIEW, rest: [] };
+  const parts = raw.split('/');
+  const view  = KNOWN_VIEWS.has(parts[0]) ? parts[0] : DEFAULT_VIEW;
+  return { view, rest: parts.slice(1) };
+}
+
+function useHashRoute() {
+  const [route, setRoute] = useState(() => parseHash(window.location.hash));
+  useEffect(() => {
+    function onHash() { setRoute(parseHash(window.location.hash)); }
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+  const navigate = useCallback((path) => {
+    // Always prefix with "/", keep it ergonomic:
+    //   navigate('cards')             → #/cards
+    //   navigate('library/playlist/42') → #/library/playlist/42
+    const clean = String(path || '').replace(/^\/+/, '');
+    window.location.hash = '/' + clean;
+  }, []);
+  return [route, navigate];
+}
+
+// --------- component ---------------------------------------------------
 
 export default function App() {
-  const [status, setStatus] = useState('loading');
-  const [playlists, setPlaylists] = useState([]);
-  const [tracks, setTracks] = useState([]);
-  const [error, setError] = useState(null);
+  const [status, setStatus] = useState('loading');   // loading | ready | error
+  const [error,  setError]  = useState(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    async function load() {
-      try {
-        const [pls, tks] = await Promise.all([api.listPlaylists(), api.listTracks()]);
-        if (cancelled) return;
-        setPlaylists(pls);
-        setTracks(tks);
-        setStatus('ready');
-      } catch (e) {
-        if (cancelled) return;
-        const msg = e instanceof ApiError
-          ? `API error ${e.status}`
-          : `Can't reach the device. Are you on Mito-Setup WiFi?`;
-        setError(msg);
-        setStatus('error');
-      }
+  const [playlists,   setPlaylists]   = useState([]);
+  const [tracks,      setTracks]      = useState([]);
+  const [currentCard, setCurrentCard] = useState({ uid: null, playlist_id: null });
+
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [route, navigate] = useHashRoute();
+  const [onboarded, setOnboarded] = useState(
+    () => typeof localStorage !== 'undefined' && localStorage.getItem(ONBOARDED_KEY) === '1'
+  );
+  function finishOnboarding() {
+    try { localStorage.setItem(ONBOARDED_KEY, '1'); } catch { /* ignore quota / private-mode */ }
+    setOnboarded(true);
+  }
+
+  // Set once the user clicks Exit. The AP tears down within ~1 s so
+  // any further API calls will fail — we take over the whole app
+  // with a "you can close this tab" screen instead of letting the
+  // SPA silently freeze when the next poll / request times out.
+  const [exited, setExited] = useState(false);
+
+  // --- fetchers ---
+  const refresh = useCallback(async () => {
+    try {
+      const [pls, tks, cc] = await Promise.all([
+        api.listPlaylists(),
+        api.listTracks(),
+        api.currentCard(),
+      ]);
+      setPlaylists(pls);
+      setTracks(tks);
+      setCurrentCard(cc);
+      setStatus('ready');
+    } catch (e) {
+      const msg = e instanceof ApiError
+        ? `API error ${e.status}${e.body?.error ? `: ${e.body.error}` : ''}`
+        : `Can't reach the device. Are you on the Mito-Setup AP?`;
+      setError(msg);
+      setStatus('error');
     }
-    load();
-    return () => { cancelled = true; };
   }, []);
 
-  return (
-    <div style={{ padding: 'var(--s-6)', maxWidth: 800, margin: '0 auto' }}>
-      <header style={{ marginBottom: 'var(--s-6)' }}>
-        <span className="eyebrow">Pipeline probe · Phase 9 scaffold</span>
-        <h1 style={{ marginTop: 'var(--s-2)' }}>Mito</h1>
-        <p className="lead">Management interface.</p>
-      </header>
+  useEffect(() => { refresh(); }, [refresh]);
 
-      {status === 'loading' && (
-        <p className="caption">Fetching playlists + tracks…</p>
-      )}
+  // --- poll the card slot once a second while we're awake ---
+  // Only matters in production (dev uses the DevToolbar to flip it).
+  // Stops polling after exit so we don't hammer a dead AP.
+  //
+  // setTimeout recursion (not setInterval) so we only ever have one
+  // request in flight. If the device is slow to respond, the next
+  // tick waits — we don't stack overlapping requests and eat into
+  // the HTTPD's 13 open-socket budget.
+  useEffect(() => {
+    if (devMock) return;
+    if (exited)  return;
+    let cancelled = false;
+    let timer = null;
+    async function tick() {
+      try { const cc = await api.currentCard(); if (!cancelled) setCurrentCard(cc); }
+      catch { /* ignore transient */ }
+      if (!cancelled) timer = setTimeout(tick, 1000);
+    }
+    tick();
+    return () => { cancelled = true; if (timer) clearTimeout(timer); };
+  }, [exited]);
 
-      {status === 'error' && (
-        <div className="card card--raised" style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}>
-          <span className="label" style={{ color: 'var(--danger)' }}>Error</span>
-          <p style={{ margin: 'var(--s-2) 0 0' }}>{error}</p>
-        </div>
-      )}
+  // --- derived handlers ---
+  function setView(id) {
+    navigate(id);
+    setDrawerOpen(false);
+  }
 
-      {status === 'ready' && (
-        <>
-          <section className="card card--raised" style={{ marginBottom: 'var(--s-4)' }}>
-            <span className="label">Playlists</span>
-            <p style={{ margin: 'var(--s-2) 0 0' }}>
-              {playlists.length} playlist{playlists.length === 1 ? '' : 's'} on device.
-            </p>
-            <ul style={{ margin: 'var(--s-3) 0 0', padding: 0, listStyle: 'none' }}>
-              {playlists.map((p) => (
-                <li key={p.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)' }}>
-                  <strong>{p.name}</strong>
-                  <span className="caption" style={{ marginLeft: 'var(--s-3)' }}>
-                    {p.track_count} track{p.track_count === 1 ? '' : 's'}
-                    {p.cards?.length > 0 && ` · ${p.cards.length} card${p.cards.length === 1 ? '' : 's'}`}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </section>
+  // Status gates. Keeping the sidebar + topbar up through loading gives
+  // a better perceived-speed feel than a full-screen spinner.
+  // Terminal state once the owner has clicked Exit — shown regardless
+  // of loading/error status so a socket error raced from the AP
+  // tearing down doesn't flash an "error" screen at them.
+  if (exited) return <Farewell/>;
 
-          <section className="card card--raised">
-            <span className="label">Tracks</span>
-            <p style={{ margin: 'var(--s-2) 0 0' }}>
-              {tracks.length} track{tracks.length === 1 ? '' : 's'} in library.
-            </p>
-          </section>
+  // First-run: empty device + never dismissed → show the walkthrough
+  // before the rest of the app. Wait until the initial fetch finishes
+  // so we don't flash onboarding before discovering existing content.
+  const isEmpty = playlists.length === 0 && tracks.length === 0;
+  if (status === 'ready' && isEmpty && !onboarded) {
+    return <Onboarding onFinish={finishOnboarding}/>;
+  }
 
-          <div style={{ marginTop: 'var(--s-6)', textAlign: 'center' }}>
-            <span className="eyebrow">Scaffold working. Full UI lands next.</span>
+  if (status === 'error') {
+    return (
+      <div className="app" style={{ minHeight: '100vh', display: 'flex' }}>
+        <div style={{ margin: 'auto', padding: 32, maxWidth: 480 }}>
+          <div className="card card--raised" style={{ borderColor: 'var(--danger)' }}>
+            <span className="label" style={{ color: 'var(--danger)' }}>Error</span>
+            <h3 style={{ margin: '8px 0 12px' }}>Could not load</h3>
+            <p style={{ margin: 0 }}>{error}</p>
           </div>
-        </>
-      )}
-    </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <div className="app" style={{ display: 'flex', minHeight: '100vh' }}>
+        <AppSidebar
+          view={route.view}
+          setView={setView}
+          playlists={playlists}
+          currentCard={currentCard}
+          open={drawerOpen}
+          onClose={() => setDrawerOpen(false)}
+        />
+        {drawerOpen && (
+          <div className="sidebar-backdrop" onClick={() => setDrawerOpen(false)}/>
+        )}
+        <main className="main" style={{ flex: 1, minWidth: 0, overflowX: 'hidden' }}>
+          {route.view === 'library' && route.rest[0] === 'playlist' && route.rest[1] && (
+            <PlaylistDetail
+              playlistId={Number(route.rest[1])}
+              allTracks={tracks}
+              allPlaylists={playlists}
+              refresh={refresh}
+              navigate={navigate}
+              onMenu={() => setDrawerOpen(true)}
+            />
+          )}
+          {route.view === 'library' && route.rest[0] !== 'playlist' && (
+            <LibraryView
+              playlists={playlists}
+              tracks={tracks}
+              navigate={navigate}
+              refresh={refresh}
+              onMenu={() => setDrawerOpen(true)}
+            />
+          )}
+          {route.view === 'cards' && (
+            <CardsView
+              playlists={playlists}
+              currentCard={currentCard}
+              refresh={refresh}
+              onMenu={() => setDrawerOpen(true)}
+            />
+          )}
+          {route.view === 'upload' && (
+            <UploadView
+              existingPlaylists={playlists}
+              refresh={refresh}
+              navigate={navigate}
+              onMenu={() => setDrawerOpen(true)}
+            />
+          )}
+          {route.view === 'settings' && (
+            <SettingsView
+              onMenu={() => setDrawerOpen(true)}
+              onExited={() => setExited(true)}
+            />
+          )}
+        </main>
+      </div>
+
+      <DevToolbar
+        currentCard={currentCard}
+        playlists={playlists}
+        onCardChange={refresh}
+      />
+    </>
   );
 }
