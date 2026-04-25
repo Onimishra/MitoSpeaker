@@ -156,7 +156,7 @@ Visual feedback per the full LED spec in AGENTS.md.
 
 ---
 
-## Phase 6 — Power management ✅ (initial) + 🟡 Phase 6-redux (post-DFR discovery)
+## Phase 6 — Power management ✅
 
 Initial pass was blind-implemented (no DFR yet). Hardware verification with the actual DFR1026 exposed two structural issues that forced a rethink:
 
@@ -175,7 +175,7 @@ These are structural limits of the DFR — we can't rely on it to be the single 
 - ✅ Keep-alive task pulses KEY 100 ms every 20 s during normal operation so the DFR's idle auto-off doesn't fire (Apr 2026 bench: confirmed working on DFR hardware).
 - ✅ Hardware-verified Apr 2026 on real DFR: KEY polarity matches assumption (active-low = press). Graceful shutdown path runs end-to-end on battery when KEY is not gated by charging mode.
 
-### Phase 6-redux — Deep-sleep model 🟡 awaiting hardware verification
+### Phase 6-redux — Deep-sleep model ✅
 
 Reshapes the shutdown / power-down story around ESP32-S3 deep sleep.
 
@@ -185,7 +185,7 @@ Reshapes the shutdown / power-down story around ESP32-S3 deep sleep.
 - ✅ **6r-c: Message rename.** `MSG_ENC_HOLD_3S → MSG_SHUTDOWN_PRIMING`, `MSG_ENC_HOLD_CANCELLED → MSG_SHUTDOWN_PRIMING_CANCELLED`. Accurate naming for the new world where both encoder-hold and idle-timeout emit the same priming warning. New `MSG_IDLE_TIMEOUT` equivalent to `MSG_ENC_HELD_5S` for the graceful-shutdown handler.
 - ✅ **6r-c: Panic 10 s reset.** `controls/` already publishes `MSG_ENC_HELD_10S`; `power/` now subscribes + calls `esp_restart()`. Plus a dedicated high-priority watchdog task in `power/` polling GPIO 17 directly every 50 ms — if the button is held low ≥10 s regardless of bus state, `esp_restart()` fires independently. Two layers: message bus for the normal case, hardware-poll for "bus / controls wedged" scenarios. True scheduler lock-up is outside reach (no external hardware watchdog).
 - ✅ **6r-b: Idle watchdog** (`src/idle/`). Lenient: playback progress, button presses, encoder rotation / click, card insert / remove all reset the timer. Threshold NVS-backed (`mito` namespace, key `idle_sec`), default 300 s. At (threshold − 2 s) publishes `MSG_SHUTDOWN_PRIMING` so the ring fills as a warning; activity during that 2 s cancels; at threshold publishes `MSG_IDLE_TIMEOUT` which power/ converts to the standard graceful-shutdown path. Disabled entirely during web mode (`MSG_WEB_MODE_ENTERED` suspends; `MSG_WEB_MODE_EXITED` resumes with a fresh window).
-- ⬜ Hardware: verify each of the six paths end-to-end:
+- ✅ Hardware: all six paths verified end-to-end (Apr 2026):
   1. 5 s encoder hold → graceful flush + deep sleep; encoder press wakes; cold-boot resumes from last track.
   2. 10 s encoder hold → immediate reset; cold-boot as usual.
   3. 5 min of no activity → ring fills at 4 min 58 s, shutdown at 5 min.
@@ -368,10 +368,12 @@ Replaces the 7d placeholder with a real single-page app. React + Vite compiled t
 
 Two real things, one nice-to-have. A previous draft of this section sprawled into six items inferred from design mocks (device rename, per-playlist notes, per-playlist color override) — none of them mapped to actual user needs; cut.
 
-### 10a — Max-volume cap ⬜
+### 10a — Max-volume cap ✅
 
-- ⬜ Expose a per-device max-volume cap in NVS, separate from the current volume. Slider in the web UI's Settings view.
-- ⬜ Clamp `playback.c`'s volume adjust logic to `min(current, max)`.
+- ✅ Per-device max-volume cap in NVS (`mito` namespace, key `vol_max`), persisted synchronously since writes are rare. New `MSG_PLAYBACK_SET_MAX_VOLUME` published from the web UI's Settings slider.
+- ✅ `playback.c` adjust-volume logic clamps to `min(current, max)`. Encoder step sizes also scaled to the cap (small_step = max / 100, big_step = max / 20, boundary = max / 20, all floored at 1) so a capped device still takes ~20 detents from silent to full and the LED ring fills the same way.
+- ✅ LED ring shows volume as percent-of-max instead of percent-of-100, so a cap of 40 % still produces a fully-lit ring at the cap. The audio actor still receives absolute 0..100; only the LED messages are rescaled.
+- ✅ If the new cap is below the current volume, snap current down immediately + republish to audio + flash the ring at the new level. Persisted alongside, so a reboot mid-cap-change doesn't snap back.
 
 **Why:** parent-of-toddler use case. Common ask; didn't build in Phase 6 because it wasn't MVP-blocking.
 
@@ -439,4 +441,7 @@ These don't block any phase but should be resolved by the end of the correspondi
 - *(Apr 2026)* — Phase 5: LED feedback actor. Two WS2812 strands (debug + user-facing ring on GPIO 38), state-machine with explicit priority ladder (error > web > volume > track > boot), fade engine with FADE_IN/HOLD/FADE_OUT phases, warm-yellow volume bar with 24-position mapping through a diffuser, 4-color track palette (green/blue/purple/bright-yellow), solid-red error codes with debug-LED mirror, 1 Hz heartbeat on the on-board LED. Startup errors from main.c now surface on the ring.
 - *(Apr 2026)* — Phase 5 verified on hardware. LEDs actor live with ring (GPIO 38) and debug (GPIO 48) on separate RMT channels, priority-laddered animations, NVS-backed global brightness cap (default 10 %), 0–5 % fine-grain volume ramp on LED 0, 4-colour track palette. On-board LED now silent except for a 1 s dim-green burst after all actors start. New wiring rule logged: ring must be on the ESP32's 5 V rail, not the amp's — otherwise WS2812 data-line noise makes the speaker crackle.
 - *(Apr 2026)* — Phase 6 closed (blind-verified, awaiting DFR hardware). Power actor drives PIN_POWER_KEY after a 1.5 s settle; controls + playback both gain shutdown states that drop all input during the 11 s KEY window so a card swap or stray button press can't kick off fresh playback mid-power-off. LED ring priming fills 3→5 s, fades to black once on commit, debug LED solid until cut. The DFR1026 doesn't expose battery voltage to the MCU; PIN_BATTERY_ADC (GPIO 1) reserved for a future voltage-divider-based reading. 10 s hard shutdown stays entirely in DFR hardware — no firmware counterpart.
+- *(Apr 2026)* — Phase 6-redux verified end-to-end on real hardware; all six deep-sleep paths confirmed. Phase 6 fully closed.
+- *(Apr 2026)* — Phase 10a: max-volume cap. NVS-persisted in the same `mito` namespace as the current volume, web-UI slider in Settings, encoder step sizes scaled to the cap so the knob feel + LED ring fill stay consistent regardless of the cap value. Setting a cap below the current level snaps current down immediately and refires the LED bar.
+- *(Apr 2026)* — Captive-portal landing reworked. The full SPA can't run reliably inside iOS CNA / Android CaptivePortalLogin (file inputs, native `<select>`, `alert` / `confirm` / `prompt` all break). New tiny `captive.html` is served at Host: 192.168.4.1; the SPA serves at Host: mito.setup (DNS hijack already wildcards every name, so the friendly hostname Just Works). Landing page UA-detects iOS/Android/desktop to give platform-specific dismiss instructions; offers a copyable URL with `navigator.clipboard.writeText` + auto-select fallback for sandboxed clipboard restrictions; "Using private DNS?" disclosure reveals the IP fallback for the ~10–20 % of Android users who break the hostname path. Researched escape options before building: `target="_blank"` and `x-safari-https://` are both unreliable in CNA; QR codes work but don't help PCs. `192.168.4.1/manage` is kept as the IP-fallback URL for Android Private DNS users.
 - *(Apr 2026)* — Phase 9 closed and Phase 7d rolled into it. Full React+Vite SPA (`Device/webui-src/`) compiled to one embedded `manage.html`, with five views + onboarding + farewell screen, in-memory mock for offline dev, and a `VITE_UPLOAD_URL` escape hatch to exercise the production upload path against httpbin. Retired the two Phase-4 dev seeds (SelfTest playlist auto-creation, auto-bind of unknown cards) now that the owner can pair through the UI. `on_web_mode_exited` primes playback for the currently-inserted card so the play button starts audio in place — no more reseat-the-card-you-never-removed UX trap. Card polling switched from `setInterval` to `setTimeout` recursion to keep one request in flight at a time. Bumped HTTPD `max_uri_handlers` 16→24 with explicit registration error checks after Settings endpoints silently overflowed the previous cap. Cut three design-inferred features with no real user need (device rename, per-playlist notes, per-playlist LED color); Phase 10 down to three items.

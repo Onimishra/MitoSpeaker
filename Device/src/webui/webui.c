@@ -72,16 +72,12 @@ static const char *TAG = "webui";
 
 // --------------------------- embedded assets ---------------------------
 
-extern const uint8_t index_html_start[]  asm("_binary_index_html_start");
-extern const uint8_t index_html_end[]    asm("_binary_index_html_end");
-extern const uint8_t style_css_start[]   asm("_binary_style_css_start");
-extern const uint8_t style_css_end[]     asm("_binary_style_css_end");
-extern const uint8_t app_js_start[]      asm("_binary_app_js_start");
-extern const uint8_t app_js_end[]        asm("_binary_app_js_end");
 // Management SPA — built from Device/webui-src/ via `npm run build`.
 // Falls back to a stub page (manage-stub.html in that same dir) at
 // CMake configure time if the build artifact doesn't exist yet; the
 // symbol is always present.
+extern const uint8_t captive_html_start[] asm("_binary_captive_html_start");
+extern const uint8_t captive_html_end[]   asm("_binary_captive_html_end");
 extern const uint8_t manage_html_start[] asm("_binary_manage_html_start");
 extern const uint8_t manage_html_end[]   asm("_binary_manage_html_end");
 
@@ -148,13 +144,16 @@ typedef struct {
     const uint8_t *end;
 } static_asset_t;
 
-static const static_asset_t STATIC_ASSETS[] = {
-    { "/",           "text/html; charset=utf-8",           index_html_start,  index_html_end  },
-    { "/style.css",  "text/css; charset=utf-8",            style_css_start,   style_css_end   },
-    { "/app.js",     "application/javascript; charset=utf-8", app_js_start,      app_js_end      },
-    { "/manage",     "text/html; charset=utf-8",           manage_html_start, manage_html_end },
-};
-#define STATIC_ASSET_COUNT (sizeof(STATIC_ASSETS) / sizeof(STATIC_ASSETS[0]))
+// Routing here is by *Host header*, not just path:
+//   - Host: mito.setup           → SPA at /         (clean URL the user types)
+//   - Host: 192.168.4.1 + /manage → SPA              (Android Private DNS fallback)
+//   - anything else              → captive landing  (CNA / probe / IP at "/")
+//
+// The captive landing is a tiny standalone HTML page that nudges the
+// user into their default browser at http://mito.setup/. The full
+// SPA can't run reliably in the iOS CNA / Android CaptivePortalLogin
+// sandbox (file inputs, native <select>, alert/confirm don't work),
+// so we keep the captive page deliberately minimal.
 
 static esp_err_t serve_embedded(httpd_req_t *req, const static_asset_t *a) {
     httpd_resp_set_type(req, a->content_type);
@@ -185,23 +184,49 @@ static esp_err_t serve_embedded(httpd_req_t *req, const static_asset_t *a) {
 //     doesn't open" flakiness during 7b bring-up.
 // The practical downside (a genuine typo to /foo shows the home page
 // silently instead of a 404) is fine for this phase.
+// Returns true if the request's Host header looks like our friendly
+// hostname (mito.setup, manage.mito.setup, etc.) — i.e. the user came
+// via the DNS hijack rather than typing the IP.
+static bool host_is_friendly_name(httpd_req_t *req) {
+    char host[64] = {0};
+    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) {
+        return false;
+    }
+    // Strip ":port" if present.
+    char *colon = strchr(host, ':');
+    if (colon) *colon = '\0';
+    // Anything that isn't a literal IPv4 we treat as the friendly path.
+    // Captive probes use real domains (captive.apple.com, etc.) and we
+    // serve those the captive landing — but those probes don't request
+    // /manage, so they never reach the SPA branch below either way.
+    return strstr(host, "mito.setup") != NULL;
+}
+
 static esp_err_t handle_any(httpd_req_t *req) {
-    // req->uri is the request-target verbatim — it can include a
-    // `?query`, which would break exact-match against the asset table.
-    // Compare only the path portion.
+    // Compare only the path portion of req->uri (drop query string).
     const char *path = req->uri;
     const char *q = strchr(path, '?');
     size_t path_len = q ? (size_t)(q - path) : strlen(path);
 
-    for (size_t i = 0; i < STATIC_ASSET_COUNT; i++) {
-        const char *asset_path = STATIC_ASSETS[i].path;
-        if (strlen(asset_path) == path_len &&
-            strncmp(path, asset_path, path_len) == 0) {
-            return serve_embedded(req, &STATIC_ASSETS[i]);
-        }
+    bool is_root   = (path_len == 1 && path[0] == '/');
+    bool is_manage = (path_len == 7 && strncmp(path, "/manage", 7) == 0);
+
+    // SPA: explicit /manage path, or root on the friendly hostname.
+    if (is_manage || (is_root && host_is_friendly_name(req))) {
+        static const static_asset_t spa = {
+            "/manage", "text/html; charset=utf-8", manage_html_start, manage_html_end
+        };
+        return serve_embedded(req, &spa);
     }
-    ESP_LOGI(TAG, "captive fallback '%s' — serving index", req->uri);
-    return serve_embedded(req, &STATIC_ASSETS[0]);   // STATIC_ASSETS[0] is "/"
+
+    // Anything else → captive landing. Includes the literal "/"
+    // request from inside the iOS CNA (Host: 192.168.4.1) and every
+    // captive-detection probe URL on every OS.
+    static const static_asset_t cap = {
+        "/", "text/html; charset=utf-8", captive_html_start, captive_html_end
+    };
+    ESP_LOGI(TAG, "serving captive landing for '%s'", req->uri);
+    return serve_embedded(req, &cap);
 }
 
 static const httpd_uri_t URI_ANY = {
@@ -336,8 +361,7 @@ static esp_err_t bring_up_server(void) {
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "HTTP server up on port 80 (wildcard handler, %u static assets)",
-             (unsigned)STATIC_ASSET_COUNT);
+    ESP_LOGI(TAG, "HTTP server up on port 80 (wildcard handler, captive + SPA routes)");
     return ESP_OK;
 }
 

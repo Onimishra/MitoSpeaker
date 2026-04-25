@@ -878,10 +878,12 @@ static esp_err_t handle_delete_track(httpd_req_t *req) {
 // --------------------------- GET/PATCH /api/settings ---------------------------
 
 // Shape:
-//   GET  /api/settings   → { led_brightness_pct: 0..100, idle_timeout_sec: 0..N }
-//   PATCH /api/settings  body: { led_brightness_pct?, idle_timeout_sec? }
+//   GET  /api/settings   → { led_brightness_pct: 0..100, idle_timeout_sec: 0..N, max_volume_pct: 0..100 }
+//   PATCH /api/settings  body: { led_brightness_pct?, idle_timeout_sec?, max_volume_pct? }
 //                        → 204 No Content
 // `idle_timeout_sec: 0` disables the idle watchdog entirely.
+// `max_volume_pct` caps how high the encoder can push playback volume;
+// current volume snaps down immediately if above the new cap.
 // Missing fields on PATCH leave the current value alone.
 
 static esp_err_t handle_get_settings(httpd_req_t *req) {
@@ -889,6 +891,7 @@ static esp_err_t handle_get_settings(httpd_req_t *req) {
     if (!root) return send_json_error(req, "500 Internal Server Error", "oom");
     cJSON_AddNumberToObject(root, "led_brightness_pct", (double)leds_get_max_brightness_percent());
     cJSON_AddNumberToObject(root, "idle_timeout_sec",   (double)idle_get_threshold_sec());
+    cJSON_AddNumberToObject(root, "max_volume_pct",     (double)playback_get_max_volume_percent());
     return send_json_tree(req, root);
 }
 
@@ -924,6 +927,21 @@ static esp_err_t handle_patch_settings(httpd_req_t *req) {
     } else if (idle && !cJSON_IsNull(idle)) {
         cJSON_Delete(body);
         return send_json_error(req, "400 Bad Request", "idle_timeout_sec must be a number");
+    }
+
+    cJSON *vmax = cJSON_GetObjectItemCaseSensitive(body, "max_volume_pct");
+    if (cJSON_IsNumber(vmax)) {
+        int v = vmax->valueint;
+        if (v < 0 || v > 100) {
+            cJSON_Delete(body);
+            return send_json_error(req, "400 Bad Request", "max_volume_pct must be 0..100");
+        }
+        msg_t m = { .kind = MSG_PLAYBACK_SET_MAX_VOLUME };
+        m.payload.setting.value = (uint16_t)v;
+        bus_publish(&m);
+    } else if (vmax && !cJSON_IsNull(vmax)) {
+        cJSON_Delete(body);
+        return send_json_error(req, "400 Bad Request", "max_volume_pct must be a number");
     }
 
     cJSON_Delete(body);

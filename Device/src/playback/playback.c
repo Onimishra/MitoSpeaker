@@ -45,12 +45,11 @@
 
 #define PREV_THRESHOLD_MS        5000   // AGENTS.md: <5s → prev track, ≥5s → restart
 #define DEFAULT_VOLUME_PERCENT     50
-#define VOL_BIG_STEP                5
-#define VOL_SMALL_STEP              1
-#define VOL_SMALL_STEP_BOUNDARY     5   // under this, use small steps
 
 #define VOL_NVS_NAMESPACE         "mito"
 #define VOL_NVS_KEY               "volume"
+#define VOL_MAX_NVS_KEY           "vol_max"
+#define DEFAULT_VOLUME_MAX_PERCENT   100
 #define VOL_DEBOUNCE_MS          5000
 
 static const char *TAG = "playback";
@@ -89,6 +88,10 @@ static portMUX_TYPE s_card_mux = portMUX_INITIALIZER_UNLOCKED;
 // Volume (0..100). NVS-persisted with a debounce.
 static int  s_volume_percent    = DEFAULT_VOLUME_PERCENT;
 static bool s_volume_nvs_dirty  = false;
+// Per-device volume cap. Encoder rotations can't push s_volume_percent
+// above this value. Written rarely (from the web UI) so persistence is
+// synchronous; no debounce. Default 100 = no effective cap.
+static int  s_volume_max_percent = DEFAULT_VOLUME_MAX_PERCENT;
 
 // Web-management mode takes precedence over playback input. When active,
 // card insertion / removal and any button / encoder events are ignored by
@@ -132,12 +135,25 @@ static void publish_volume(void) {
     bus_publish(&m);
 }
 
+// The LED ring displays volume as a fraction of the user-set max cap
+// rather than the absolute 0..100 scale. That way setting max to 40
+// still produces a full ring at max — otherwise the kids ask why 40 %
+// "won't go higher when there's still this many LEDs left". Audio
+// still receives absolute 0..100; only the LED message is rescaled.
+static uint8_t volume_as_pct_of_max(void) {
+    if (s_volume_max_percent <= 0) return 0;
+    int scaled = (s_volume_percent * 100) / s_volume_max_percent;
+    if (scaled < 0)   scaled = 0;
+    if (scaled > 100) scaled = 100;
+    return (uint8_t)scaled;
+}
+
 // Tell leds/ to flash the volume bar for 3 s. Separate from publish_volume()
 // so e.g. the first boot-time volume push doesn't fire this (boot uses the
 // dedicated MSG_LED_BOOT_PREVIEW with a fade-in).
 static void publish_led_volume(void) {
     msg_t m = { .kind = MSG_LED_VOLUME_SHOW };
-    m.payload.volume.level = (uint8_t)s_volume_percent;
+    m.payload.volume.level = volume_as_pct_of_max();
     bus_publish(&m);
 }
 
@@ -149,23 +165,33 @@ static void publish_led_track(uint16_t track_index) {
 
 // Apply N encoder detents, one at a time, so the small/large step boundary
 // behaves correctly on a single rotation that crosses it.
+//
+// Step sizes are scaled to the user-visible 0..max range so a capped
+// device still takes ~20 detents from silent to full. At max=100 the
+// math collapses to the original small=1 / big=5 / boundary=5. At
+// lower caps all three shrink proportionally, floored at 1 so a
+// very low cap still moves one step per detent.
 static void adjust_volume(int detents) {
     int direction = (detents > 0) ? 1 : -1;
     int count     = (detents > 0) ? detents : -detents;
+
+    int big_step       = s_volume_max_percent / 20;  if (big_step       < 1) big_step       = 1;
+    int small_step     = s_volume_max_percent / 100; if (small_step     < 1) small_step     = 1;
+    int small_boundary = s_volume_max_percent / 20;  if (small_boundary < 1) small_boundary = 1;
 
     for (int i = 0; i < count; i++) {
         int step;
         if (direction > 0) {
             // going up: use small steps while strictly below the boundary
-            step = (s_volume_percent < VOL_SMALL_STEP_BOUNDARY) ? VOL_SMALL_STEP : VOL_BIG_STEP;
+            step = (s_volume_percent < small_boundary) ? small_step : big_step;
         } else {
             // going down: use small steps when at or below the boundary
-            // (so 5 → 4 is a small step, not 5 → 0)
-            step = (s_volume_percent <= VOL_SMALL_STEP_BOUNDARY) ? VOL_SMALL_STEP : VOL_BIG_STEP;
+            // (so boundary → boundary-1 is a small step, not a big jump)
+            step = (s_volume_percent <= small_boundary) ? small_step : big_step;
         }
         s_volume_percent += direction * step;
-        if (s_volume_percent < 0)   s_volume_percent = 0;
-        if (s_volume_percent > 100) s_volume_percent = 100;
+        if (s_volume_percent < 0)                        s_volume_percent = 0;
+        if (s_volume_percent > s_volume_max_percent)     s_volume_percent = s_volume_max_percent;
     }
 
     ESP_LOGI(TAG, "volume %d%%", s_volume_percent);
@@ -203,7 +229,53 @@ static void load_volume_from_nvs(void) {
         s_volume_percent = v;
         ESP_LOGI(TAG, "loaded volume=%d%% from NVS", (int)v);
     }
+    uint8_t vmax = DEFAULT_VOLUME_MAX_PERCENT;
+    if (nvs_get_u8(h, VOL_MAX_NVS_KEY, &vmax) == ESP_OK) {
+        if (vmax > 100) vmax = 100;
+        s_volume_max_percent = vmax;
+        ESP_LOGI(TAG, "loaded volume max=%d%% from NVS", (int)vmax);
+    }
+    // Defensive clamp in case the two values got out of sync somehow
+    // (shouldn't happen, but a corrupted NVS page shouldn't give a kid
+    // unexpected full-volume playback).
+    if (s_volume_percent > s_volume_max_percent) {
+        s_volume_percent = s_volume_max_percent;
+    }
     nvs_close(h);
+}
+
+// Apply a new max-volume cap. Persists to NVS synchronously (writes are
+// rare — only when the owner adjusts the slider in the web UI). If the
+// current volume exceeds the new cap, drop it immediately and tell the
+// audio actor + LED ring so a kid mid-blast can't outrun the fix.
+static void set_volume_max(uint8_t new_max) {
+    if (new_max > 100) new_max = 100;
+    if ((int)new_max == s_volume_max_percent) return;
+    s_volume_max_percent = new_max;
+    ESP_LOGI(TAG, "volume max -> %d%%", s_volume_max_percent);
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(VOL_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(h, VOL_MAX_NVS_KEY, (uint8_t)s_volume_max_percent);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK) ESP_LOGW(TAG, "save vol_max: %s", esp_err_to_name(err));
+
+    if (s_volume_percent > s_volume_max_percent) {
+        s_volume_percent = s_volume_max_percent;
+        publish_volume();
+        publish_led_volume();
+        // The new lower volume is the real thing now; persist it too so
+        // a reboot mid-cap-change doesn't snap back to the old value.
+        s_volume_nvs_dirty = true;
+        xTimerReset(s_vol_debounce, 0);
+    }
+}
+
+uint8_t playback_get_max_volume_percent(void) {
+    return (uint8_t)s_volume_max_percent;
 }
 
 // --------------------------- play helpers ---------------------------
@@ -583,7 +655,7 @@ static void playback_task(void *arg) {
     // playback starts. Preempted by anything higher priority (errors, etc.).
     {
         msg_t m = { .kind = MSG_LED_BOOT_PREVIEW };
-        m.payload.volume.level = (uint8_t)s_volume_percent;
+        m.payload.volume.level = volume_as_pct_of_max();
         bus_publish(&m);
     }
 
@@ -609,6 +681,9 @@ static void playback_task(void *arg) {
             case MSG_SHUTDOWN_GRACEFUL:    on_shutdown_graceful(); break;
             case MSG_WEB_MODE_ENTERED:     on_web_mode_entered();  break;
             case MSG_WEB_MODE_EXITED:      on_web_mode_exited();   break;
+            case MSG_PLAYBACK_SET_MAX_VOLUME:
+                set_volume_max((uint8_t)msg.payload.setting.value);
+                break;
             default:                       break;
         }
     }
@@ -659,6 +734,7 @@ esp_err_t playback_start(void) {
     bus_subscribe(MSG_SHUTDOWN_GRACEFUL,   s_queue);
     bus_subscribe(MSG_WEB_MODE_ENTERED,    s_queue);
     bus_subscribe(MSG_WEB_MODE_EXITED,     s_queue);
+    bus_subscribe(MSG_PLAYBACK_SET_MAX_VOLUME, s_queue);
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         playback_task, "playback_task", PLAYBACK_TASK_STACK, NULL,

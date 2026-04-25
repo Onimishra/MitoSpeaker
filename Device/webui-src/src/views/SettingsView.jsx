@@ -23,15 +23,18 @@ const IDLE_CHOICES = [
 ];
 
 const LED_DEBOUNCE_MS = 300;
+const VOL_DEBOUNCE_MS = 300;
 
 export function SettingsView({ onMenu, onExited }) {
   const [status,  setStatus]  = useState('loading'); // loading | ready | error
   const [error,   setError]   = useState(null);
   const [serverS, setServerS] = useState(null);      // last known server state
   const [led,     setLed]     = useState(100);
+  const [volMax,  setVolMax]  = useState(100);
   const [idle,    setIdle]    = useState(300);
-  const [savingKey, setSavingKey] = useState(null);  // 'led' | 'idle' | null
+  const [savingKey, setSavingKey] = useState(null);  // 'led' | 'vol' | 'idle' | null
   const ledTimer = useRef(null);
+  const volTimer = useRef(null);
 
   // --- initial load ---
   useEffect(() => {
@@ -42,6 +45,7 @@ export function SettingsView({ onMenu, onExited }) {
         if (cancelled) return;
         setServerS(s);
         setLed(s.led_brightness_pct);
+        setVolMax(s.max_volume_pct ?? 100);
         setIdle(s.idle_timeout_sec);
         setStatus('ready');
       } catch (e) {
@@ -70,6 +74,26 @@ export function SettingsView({ onMenu, onExited }) {
       alert('Could not save LED brightness. Check the console.');
     } finally {
       setSavingKey(k => k === 'led' ? null : k);
+    }
+  }
+
+  // --- Max volume: same debounced pattern as LED ---
+  function onVolMaxChange(nextPct) {
+    setVolMax(nextPct);
+    if (volTimer.current) clearTimeout(volTimer.current);
+    volTimer.current = setTimeout(() => commitVolMax(nextPct), VOL_DEBOUNCE_MS);
+  }
+  async function commitVolMax(pct) {
+    setSavingKey('vol');
+    try {
+      await api.patchSettings({ max_volume_pct: pct });
+      setServerS(s => s ? { ...s, max_volume_pct: pct } : s);
+    } catch (e) {
+      console.error('max volume patch failed', e);
+      setVolMax(serverS?.max_volume_pct ?? 100);
+      alert('Could not save max volume. Check the console.');
+    } finally {
+      setSavingKey(k => k === 'vol' ? null : k);
     }
   }
 
@@ -140,6 +164,14 @@ export function SettingsView({ onMenu, onExited }) {
         </SettingCard>
 
         <SettingCard
+          title="Max volume"
+          sub="Hard ceiling on how high the encoder can push playback volume. If the current level is above the new cap, it drops down immediately."
+          saving={savingKey === 'vol'}
+        >
+          <VolumeSlider value={volMax} onChange={onVolMaxChange} min={10}/>
+        </SettingCard>
+
+        <SettingCard
           title="Idle shutdown"
           sub="How long the device sits idle before it powers itself down. 'Never' disables the watchdog entirely — device stays on until you unplug or hold the encoder."
           saving={savingKey === 'idle'}
@@ -177,12 +209,12 @@ function SettingCard({ title, sub, saving, children }) {
   );
 }
 
-function VolumeSlider({ value, onChange }) {
+function VolumeSlider({ value, onChange, min = 0 }) {
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
       <input
         type="range"
-        min={0} max={100} step={5}
+        min={min} max={100} step={5}
         value={value}
         onChange={e => onChange(Number(e.target.value))}
         className="paper-slider"

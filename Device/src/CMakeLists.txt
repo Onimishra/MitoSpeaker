@@ -19,7 +19,7 @@ idf_component_register(
              esp_wifi esp_http_server esp_netif
 )
 
-# Embed the three web-UI assets into the firmware.
+# Embed the management SPA into the firmware.
 #
 # We can't use IDF's `target_add_binary_data()` or the `EMBED_FILES`
 # directive directly: both register an `add_custom_command` that runs at
@@ -36,18 +36,13 @@ idf_component_register(
 # webui.c's externs expect. `BINARY` keeps the blob byte-exact (no NUL
 # terminator added); we rely on `_end - _start` in webui.c, not on the
 # blob being a C string.
-# Three kinds of embedded blobs:
-#   1. Captive-portal landing page (webui/index.html) + its CSS/JS — shown
-#      in the OS's captive modal right after the user joins the AP.
-#      Inline, tiny, self-contained per the 7b notes.
-#   2. Built Phase-9 management SPA (webui-src/dist/manage.html) — the
-#      full React app served at /manage, produced by `npm run build` in
-#      Device/webui-src/. See Device/webui-src/README.md.
 #
-# The SPA is an optional build product — on a fresh checkout it doesn't
-# exist until someone runs the build. We fall back to a tiny stub file
-# so the firmware still compiles; serving /manage from the stub shows
-# a helpful "run npm build" message instead of a link error.
+# The SPA (webui-src/dist/manage.html) is produced by `npm run build`
+# in Device/webui-src/. See Device/webui-src/README.md. It's an optional
+# build product — on a fresh checkout it doesn't exist until someone
+# runs the build. We fall back to a tiny stub file so the firmware
+# still compiles; serving the stub shows a helpful "run npm build"
+# message instead of a link error.
 
 set(WEBUI_DIR     "${CMAKE_CURRENT_SOURCE_DIR}/../webui")
 set(WEBUI_SPA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../webui-src/dist")
@@ -61,30 +56,26 @@ set(_webui_embed_script "$ENV{IDF_PATH}/tools/cmake/scripts/data_file_embed_asm.
 # have changed. Bit me once (Apr 2026) when the management SPA was
 # rebuilt but the firmware still embedded the previous bundle.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${WEBUI_DIR}/index.html"
-    "${WEBUI_DIR}/style.css"
-    "${WEBUI_DIR}/app.js"
+    "${WEBUI_DIR}/captive.html"
     "${WEBUI_SPA_DIR}/manage.html"
     "${CMAKE_CURRENT_SOURCE_DIR}/../webui-src/manage-stub.html"
 )
 
-# Captive-portal static assets.
-foreach(_blob index.html style.css app.js)
-    set(_data_file "${WEBUI_DIR}/${_blob}")
-    set(_asm_file  "${CMAKE_BINARY_DIR}/${_blob}.S")
-    execute_process(
-        COMMAND ${CMAKE_COMMAND}
-                -D "DATA_FILE=${_data_file}"
-                -D "SOURCE_FILE=${_asm_file}"
-                -D "FILE_TYPE=BINARY"
-                -P "${_webui_embed_script}"
-        RESULT_VARIABLE _webui_embed_rc
-    )
-    if(NOT _webui_embed_rc EQUAL 0)
-        message(FATAL_ERROR "Failed to embed ${_blob} (rc=${_webui_embed_rc})")
-    endif()
-    target_sources(${COMPONENT_LIB} PRIVATE "${_asm_file}")
-endforeach()
+# Captive-portal landing page — shown inside the iOS / Android captive
+# modal at Host: 192.168.4.1. Hands the user off to the full SPA.
+set(_captive_asm "${CMAKE_BINARY_DIR}/captive.html.S")
+execute_process(
+    COMMAND ${CMAKE_COMMAND}
+            -D "DATA_FILE=${WEBUI_DIR}/captive.html"
+            -D "SOURCE_FILE=${_captive_asm}"
+            -D "FILE_TYPE=BINARY"
+            -P "${_webui_embed_script}"
+    RESULT_VARIABLE _captive_embed_rc
+)
+if(NOT _captive_embed_rc EQUAL 0)
+    message(FATAL_ERROR "Failed to embed captive.html (rc=${_captive_embed_rc})")
+endif()
+target_sources(${COMPONENT_LIB} PRIVATE "${_captive_asm}")
 
 # Management SPA — pick the real build if it exists, else a small stub
 # that tells the user to run `npm run build`. The stub file lives in

@@ -60,6 +60,7 @@ typedef enum {
     MSG_SYSTEM_READY,        // published by main.c after every actor has started; triggers the debug-LED green burst
     MSG_IDLE_TIMEOUT,        // published by idle/ at N-sec-no-activity — triggers graceful shutdown (equivalent to MSG_ENC_HELD_5S)
     MSG_IDLE_SET_THRESHOLD,  // request to change idle-shutdown threshold at runtime; payload.setting.value = seconds (0 = disable)
+    MSG_PLAYBACK_SET_MAX_VOLUME, // request to change the per-device volume cap; payload.setting.value = percent 0..100
 
     // ---- storage ----
     MSG_STATE_SAVE_REQUEST,

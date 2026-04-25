@@ -1,8 +1,11 @@
 # Mito management SPA — source
 
 React + Vite, compiled to a single self-contained `manage.html` that
-the firmware embeds and serves at `http://192.168.4.1/manage` whenever
-the device is in web-management mode.
+the firmware embeds and serves at `http://192.168.4.1/` (with `/manage`
+kept as an alias) whenever the device is in web-management mode.
+`/` is where iOS / Android land the captive-portal modal after the
+DHCP option-114 hint, so the management UI pops automatically when the
+owner joins the AP.
 
 ## Build
 

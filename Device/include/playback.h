@@ -17,6 +17,12 @@
 // those. NVS must be initialized before this (done in main.c).
 esp_err_t playback_start(void);
 
+// Current max-volume cap (percent, 0..100). Set via
+// MSG_PLAYBACK_SET_MAX_VOLUME and persisted in NVS. The encoder
+// can't raise `current volume` above this value. Default is 100
+// (no effective cap).
+uint8_t playback_get_max_volume_percent(void);
+
 // Copy the UID of the currently-inserted RFID card into `uid_out`.
 // Writes the UID length to `*len_out`. Returns ESP_OK if a card is
 // present, ESP_ERR_NOT_FOUND if no card. `uid_out` must have room for

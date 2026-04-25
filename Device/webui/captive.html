@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mito · Setup</title>
+<!--
+  Served at "/" on Host: 192.168.4.1 — i.e. inside the iOS Captive
+  Network Assistant or Android CaptivePortalLogin sandbox right after
+  the user joins the Mito-Setup AP.
+
+  The full management UI lives at http://mito.setup/ (DNS hijack maps
+  the hostname to us). The captive-portal sandbox can't run that UI
+  reliably — file inputs, native <select>, alert/confirm/prompt all
+  break or look wrong — so this page exists only to hand the user off
+  to their real browser.
+
+  Constraints worth keeping in mind when editing:
+  - Inline CSS only (sandboxes drop external <link> stylesheets).
+  - No clipboard API guarantees: try writeText() opportunistically,
+    fall back to selecting an <input> so the user can long-press → Copy.
+  - <details>/<summary> work everywhere; alerts and prompts don't.
+  - Keep small — captive modals time out on slow loads.
+-->
+<style>
+  :root {
+    --ink:    #1e1a16;
+    --paper:  #f7f3ec;
+    --card:   #fdfaf3;
+    --muted:  #7a6f5f;
+    --accent: #d97757;
+    --line:   rgba(30, 26, 22, 0.14);
+    --ok:     #4a7a4a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    display: flex; align-items: center; justify-content: center;
+    padding: 24px 16px;
+    background-image: radial-gradient(circle at center, rgba(30,26,22,0.05) 1.2px, transparent 1.6px);
+    background-size: 22px 22px;
+  }
+  .card {
+    width: 100%; max-width: 440px;
+    background: var(--card);
+    border: 1.5px solid var(--ink);
+    border-radius: 6px;
+    box-shadow: 5px 5px 0 var(--ink);
+    padding: 26px 22px 22px;
+  }
+  .logo {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11px; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--muted);
+    margin-bottom: 16px;
+  }
+  .logo-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--accent);
+    border: 1.5px solid var(--ink);
+  }
+  h1 {
+    margin: 0 0 10px;
+    font-size: 26px; line-height: 1.1;
+    letter-spacing: -0.015em; font-weight: 700;
+  }
+  p { margin: 0 0 16px; font-size: 15px; line-height: 1.55; color: var(--muted); }
+  .step {
+    margin: 0 0 18px;
+    padding: 12px 14px;
+    border-left: 3px solid var(--accent);
+    background: rgba(217, 119, 87, 0.08);
+    font-size: 14px; line-height: 1.55;
+  }
+  .step strong { color: var(--ink); }
+  .url-row {
+    display: flex; gap: 6px; margin: 0 0 4px;
+  }
+  .url-input {
+    flex: 1; min-width: 0;
+    padding: 10px 12px;
+    border: 1.5px solid var(--ink);
+    border-radius: 4px;
+    background: #fff;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 16px;
+    color: var(--ink);
+    -webkit-user-select: all; user-select: all;
+  }
+  .url-input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .copy-btn {
+    padding: 10px 14px;
+    background: var(--accent); color: #fff;
+    border: 1.5px solid var(--ink);
+    border-radius: 4px; box-shadow: 2px 2px 0 var(--ink);
+    font-weight: 600; font-size: 14px;
+    cursor: pointer; white-space: nowrap;
+  }
+  .copy-btn:active { transform: translate(1px, 1px); box-shadow: 1px 1px 0 var(--ink); }
+  .copy-btn[data-state="ok"] { background: var(--ok); }
+  .copy-hint {
+    margin: 4px 0 0;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11px; color: var(--muted);
+    letter-spacing: 0.04em;
+  }
+  details {
+    margin-top: 16px; padding-top: 14px;
+    border-top: 1px dashed var(--line);
+  }
+  summary {
+    cursor: pointer; font-size: 13px; color: var(--muted);
+    list-style: none;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::before {
+    content: "▸ "; display: inline-block;
+    transition: transform 120ms;
+  }
+  details[open] summary::before { content: "▾ "; }
+  .fallback {
+    margin-top: 12px; font-size: 13px; color: var(--muted); line-height: 1.55;
+  }
+  .fallback p { margin: 0 0 8px; font-size: 13px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo"><span class="logo-dot"></span> Mito · Setup</div>
+    <h1>You're connected.</h1>
+    <p>
+      Open the setup page in your browser to get going. You'll stay
+      connected to Mito the whole time.
+    </p>
+
+    <div class="step">
+      <strong>Step 1.</strong> Copy this address:
+      <div class="url-row" style="margin-top: 10px;">
+        <input class="url-input" id="primary" type="text" readonly value="http://mito.setup/" autocomplete="off">
+        <button class="copy-btn" id="copy-primary" data-target="primary">Copy</button>
+      </div>
+      <p class="copy-hint" id="primary-hint"></p>
+    </div>
+
+    <div class="step" id="dismiss">
+      <strong>Step 2.</strong> Open your browser <em>without disconnecting</em> and paste.
+    </div>
+
+    <details>
+      <summary>Using private DNS?</summary>
+      <div class="fallback">
+        <p>
+          If you've set Android's <strong>Private DNS</strong> to a specific
+          provider (e.g. Cloudflare or Google), the friendly name above won't
+          resolve while you're on Mito's Wi-Fi. Use the IP instead:
+        </p>
+        <div class="url-row">
+          <input class="url-input" id="fallback" type="text" readonly value="http://192.168.4.1/manage" autocomplete="off">
+          <button class="copy-btn" id="copy-fallback" data-target="fallback">Copy</button>
+        </div>
+        <p class="copy-hint" id="fallback-hint"></p>
+      </div>
+    </details>
+  </div>
+
+<script>
+(function () {
+  // Platform-specific copy for "open your browser without disconnecting".
+  // CNA = Captive Network Assistant (iOS), CaptivePortalLogin (Android).
+  // Desktop is unusual but possible (laptop joining the AP) and shouldn't
+  // see captive UI at all on most OSes — but if someone did open
+  // 192.168.4.1 in a normal browser, the generic instruction still
+  // makes sense.
+  var ua = navigator.userAgent || '';
+  var isIos = /iPad|iPhone|iPod/.test(ua) ||
+              (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  var isAndroid = /Android/.test(ua);
+  var instr;
+  if (isIos) {
+    instr = 'Tap <strong>Cancel</strong> at the top-left, choose ' +
+            '<strong>Use Without Internet</strong>, then open Safari and paste.';
+  } else if (isAndroid) {
+    instr = 'Tap the back arrow, choose <strong>Use this network as is</strong>, ' +
+            'then open Chrome and paste.';
+  } else {
+    instr = 'Open a new tab in your browser and paste. Stay connected to ' +
+            '<strong>Mito-Setup</strong> Wi-Fi.';
+  }
+  document.getElementById('dismiss').innerHTML =
+    '<strong>Step 2.</strong> ' + instr;
+
+  // Auto-select on focus so a single tap exposes the system Copy menu
+  // even if the clipboard API is gated.
+  function wireSelect(id) {
+    var el = document.getElementById(id);
+    el.addEventListener('focus', function () { el.select(); });
+    el.addEventListener('click', function () { el.select(); });
+  }
+  wireSelect('primary');
+  wireSelect('fallback');
+
+  function flash(btn, hintEl, text, ok) {
+    btn.dataset.state = ok ? 'ok' : '';
+    var prev = btn.textContent;
+    btn.textContent = text;
+    if (hintEl) hintEl.textContent = '';
+    setTimeout(function () {
+      btn.dataset.state = '';
+      btn.textContent = prev === 'Copied!' || prev === 'Long-press' ? 'Copy' : prev;
+    }, 1800);
+  }
+
+  // Try the Async Clipboard API first — it works in many CNA versions
+  // when triggered from a click handler. If it fails (sandbox gated,
+  // not a secure context, etc.), select the input so the user can
+  // long-press and use the native Copy menu.
+  function wireCopy(btnId) {
+    var btn = document.getElementById(btnId);
+    var input = document.getElementById(btn.dataset.target);
+    var hint = document.getElementById(btn.dataset.target + '-hint');
+    btn.addEventListener('click', function () {
+      input.focus(); input.select();
+      var text = input.value;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+          btn.dataset.state = 'ok';
+          btn.textContent = 'Copied!';
+          setTimeout(function () {
+            btn.dataset.state = '';
+            btn.textContent = 'Copy';
+          }, 1800);
+        }).catch(function () {
+          if (hint) hint.textContent = 'Long-press the address \u2192 Copy';
+        });
+      } else {
+        if (hint) hint.textContent = 'Long-press the address \u2192 Copy';
+      }
+    });
+  }
+  wireCopy('copy-primary');
+  wireCopy('copy-fallback');
+})();
+</script>
+</body>
+</html>

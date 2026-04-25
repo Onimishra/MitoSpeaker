@@ -86,6 +86,7 @@ let currentCard = { uid: null, playlist_id: null };
 let settings = {
   led_brightness_pct: 100,
   idle_timeout_sec:   300,
+  max_volume_pct:     100,
 };
 
 // ---------- Simulated latency -----------------------------------------
@@ -298,6 +299,11 @@ export async function patchSettings(patch) {
     if (v < 0 || v > 65535) throw new ApiError(400, { error: 'idle_timeout_sec must be 0..65535' });
     // Mirror the server clamp: 0 (disabled) or ≥10 seconds.
     settings.idle_timeout_sec = (v === 0) ? 0 : Math.max(10, v);
+  }
+  if (patch.max_volume_pct != null) {
+    const v = Number(patch.max_volume_pct);
+    if (v < 0 || v > 100) throw new ApiError(400, { error: 'max_volume_pct must be 0..100' });
+    settings.max_volume_pct = v;
   }
   return null;
 }
