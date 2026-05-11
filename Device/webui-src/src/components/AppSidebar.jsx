@@ -19,6 +19,7 @@ export function AppSidebar({
   view, setView,
   playlists,
   currentCard,      // { uid, playlist_id } from /api/current-card (or mock)
+  onExit,           // called when the user confirms "leave management mode"
   open, onClose,
 }) {
   return (
@@ -29,7 +30,9 @@ export function AppSidebar({
       background: 'var(--paper-00)',
       display: 'flex',
       flexDirection: 'column',
-      height: '100vh',
+      // height comes from .sidebar in app.css — uses 100dvh with a
+      // 100vh fallback so iOS/Android browsers don't extend the
+      // drawer behind the bottom toolbar.
       position: 'sticky',
       top: 0,
     }}>
@@ -159,7 +162,48 @@ export function AppSidebar({
         currentCard={currentCard}
         playlists={playlists}
       />
+
+      {onExit && <ExitButton onExit={onExit}/>}
     </aside>
+  );
+}
+
+// Persistent exit affordance — every editing session ends with this,
+// so it sits as a proper primary-styled button at the bottom of the
+// sidebar where the eye lands when scanning for "what's next". The
+// vermillion + ink-shadow treatment matches the rest of the app's
+// primary CTAs (Add tracks, Upload to library, etc.) — same visual
+// weight, same affordance.
+function ExitButton({ onExit }) {
+  return (
+    <div style={{
+      padding: '12px 12px 14px',
+      borderTop: '1px solid var(--border)',
+      background: 'var(--paper-00)',
+    }}>
+      <button
+        onClick={onExit}
+        style={{
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          gap: 8,
+          width: '100%',
+          padding: '12px 16px',
+          border: '1.5px solid var(--ink-0)',
+          background: 'var(--vermilion-0)',
+          color: 'var(--paper-00)',
+          borderRadius: 4,
+          boxShadow: '2px 2px 0 var(--ink-0)',
+          fontFamily: 'var(--font-body)', fontSize: 14, fontWeight: 600,
+          cursor: 'pointer', textAlign: 'left',
+        }}
+        onMouseDown={(e) => { e.currentTarget.style.transform = 'translate(1px, 1px)'; e.currentTarget.style.boxShadow = '1px 1px 0 var(--ink-0)'; }}
+        onMouseUp={(e)   => { e.currentTarget.style.transform = ''; e.currentTarget.style.boxShadow = '2px 2px 0 var(--ink-0)'; }}
+        onMouseLeave={(e)=> { e.currentTarget.style.transform = ''; e.currentTarget.style.boxShadow = '2px 2px 0 var(--ink-0)'; }}
+      >
+        <Icon name="arrow-right" size={14}/>
+        Leave management mode
+      </button>
+    </div>
   );
 }
 

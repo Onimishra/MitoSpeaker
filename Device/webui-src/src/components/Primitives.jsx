@@ -12,7 +12,7 @@
 import {
   Library, CreditCard, Upload, SlidersHorizontal, X, Menu,
   ArrowLeft, Plus, Check, Trash2, Search, AlertCircle,
-  Pencil, ArrowRight, ChevronRight, ChevronDown, Music,
+  Pencil, ArrowRight, ChevronRight, ChevronDown, ChevronUp, Music,
 } from 'lucide-react';
 
 // Map of name → component. Adding an icon is: import it above, add
@@ -35,6 +35,7 @@ const ICONS = {
   'arrow-right':        ArrowRight,
   'chevron-right':      ChevronRight,
   'chevron-down':       ChevronDown,
+  'chevron-up':         ChevronUp,
   'music':              Music,
 };
 

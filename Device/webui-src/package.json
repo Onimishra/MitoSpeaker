@@ -10,10 +10,11 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
+    "@breezystack/lamejs": "^1.2.7",
+    "jsmediatags": "^3.9.7",
     "lucide-react": "^0.454.0",
-    "jsmediatags": "^3.9.7"
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.3",

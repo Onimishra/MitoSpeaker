@@ -1,16 +1,28 @@
 // UploadView — four-phase upload flow.
 //
-//   pick     → file input; selected files become "pending" draft tracks
-//   review   → ID3 metadata pre-populated; user cleans up per-group +
-//              per-track before committing
+//   pick      → file input; selected files become "pending" draft tracks
+//   review    → ID3 metadata pre-populated; user cleans up per-group +
+//               per-track before committing. Non-MP3 inputs (e.g. iTunes
+//               Plus .m4a) are transcoded to MP3 in the background here
+//               — review is interactive immediately for ready files,
+//               just gated on the Upload button until all transcodes
+//               finish. ID3 tags are extracted from the source file
+//               (jsmediatags handles MP4 atoms) BEFORE transcoding,
+//               then preserved on the encoded MP3 — Web Audio's
+//               decodeAudioData would otherwise strip them.
 //   uploading → sequential POST /api/tracks per file, then PATCH per
-//              file for metadata. Per-file status + overall progress.
-//   complete → three options: new playlist from these, add to existing,
-//              or just land them in the library.
+//               file for metadata. Per-file status + overall progress.
+//   complete  → three options: new playlist from these, add to existing,
+//               or just land them in the library.
 //
-// Server caps uploads at 50 MB per file and accepts only .mp3 today.
-// We enforce both client-side with clear messages so users don't wait
-// out an upload to see a 400.
+// Server side stays MP3-only — the firmware's audio actor uses a Helix
+// MP3 decoder, no AAC. Browser-side transcoding lets us accept .m4a
+// from iTunes purchases without shipping a second decoder on the
+// device. Quality target: 192 kbps CBR (see utils/transcode.js).
+//
+// Server caps uploads at 50 MB per file. We enforce both extension +
+// size client-side with clear messages so users don't wait out an
+// upload to see a 400.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Topbar } from '../components/Topbar.jsx';
@@ -19,15 +31,24 @@ import { api, ApiError } from '../api.js';
 import { extractId3 } from '../utils/id3.js';
 import { fmtDuration } from '../utils/format.js';
 import { playlistColor, playlistUsesPaper } from '../utils/colors.js';
+import { transcodeToMp3, needsTranscode } from '../utils/transcode.js';
 
 const MAX_FILE_MB       = 50;
 const MAX_FILE_BYTES    = MAX_FILE_MB * 1024 * 1024;
-const ACCEPTED_MIME     = 'audio/mpeg,.mp3';
-const ACCEPTED_HINT     = 'MP3 files only for now · up to 50 MB each';
+const ACCEPTED_EXTS     = ['.mp3', '.m4a'];
+const ACCEPTED_MIME     = 'audio/mpeg,audio/mp4,audio/x-m4a,.mp3,.m4a';
+const ACCEPTED_HINT     = 'MP3 or M4A · up to 50 MB each';
 
 export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
-  const [phase,   setPhase]   = useState('pick');    // pick | review | uploading | complete
-  const [drafts,  setDrafts]  = useState([]);        // [{tid, file, title, artist, album, track_number, year, status, id?, error?, progress?}]
+  const [phase,  setPhase]  = useState('pick');    // pick | review | uploading | complete
+  // Drafts shape:
+  //   { tid, file, title, artist, album, track_number, year,
+  //     status, id?, error?, progress?,
+  //     transcode: null | { state: 'busy'|'failed', frac: 0..1, error?: string } }
+  //   transcode === null means the file is ready (either MP3 to begin
+  //   with, or transcoding finished). The Upload button is gated on
+  //   every draft having transcode === null.
+  const [drafts, setDrafts] = useState([]);
   const inputRef = useRef(null);
 
   // ---------- phase: pick ----------
@@ -36,8 +57,10 @@ export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
     const accepted = [];
     const rejected = [];
     for (const f of fileList) {
-      if (!f.name.toLowerCase().endsWith('.mp3')) { rejected.push({ f, reason: 'not an .mp3 file' }); continue; }
-      if (f.size > MAX_FILE_BYTES)                { rejected.push({ f, reason: `over ${MAX_FILE_MB} MB` }); continue; }
+      const lower = f.name.toLowerCase();
+      const okExt = ACCEPTED_EXTS.some(ext => lower.endsWith(ext));
+      if (!okExt)                  { rejected.push({ f, reason: 'not an .mp3 or .m4a file' }); continue; }
+      if (f.size > MAX_FILE_BYTES) { rejected.push({ f, reason: `over ${MAX_FILE_MB} MB` }); continue; }
       accepted.push(f);
     }
     if (rejected.length && accepted.length === 0) {
@@ -49,8 +72,9 @@ export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
       if (!proceed) return;
     }
 
-    // Build drafts with fallback title immediately so the review UI
-    // has something to render while ID3 extraction runs in parallel.
+    // Build drafts immediately and switch to review. Non-MP3 files
+    // get marked transcode='busy' so the row shows a progress bar; the
+    // background transcode loop kicks them through to ready.
     const bases = accepted.map((file, i) => ({
       tid:          i + 1,
       file,
@@ -61,18 +85,56 @@ export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
       year:         null,
       status:       'pending',
       progress:     0,
+      transcode:    needsTranscode(file) ? { state: 'busy', frac: 0 } : null,
     }));
     setDrafts(bases);
     setPhase('review');
 
-    // Extract ID3 tags per file. Fan out all reads at once; the
-    // library handles them async and they're ~small. As each returns,
-    // update that track's metadata in place.
+    // ID3 tags from the SOURCE file. jsmediatags handles MP4 atoms,
+    // so this works for both .mp3 and .m4a. Crucially we read tags
+    // BEFORE transcoding — Web Audio's decodeAudioData strips them.
     accepted.forEach((file, i) => {
       extractId3(file).then(tags => {
         setDrafts(ds => ds.map(d => d.tid === i + 1 ? { ...d, ...tags } : d));
       });
     });
+
+    // Transcode non-MP3 files in series in the background. The user
+    // can edit ID3 on already-ready rows while this runs.
+    runBackgroundTranscoding(bases);
+  }
+
+  // Walk the drafts in tid order, transcoding any whose transcode
+  // field is non-null. Series, not parallel: each encode pegs the
+  // main thread for several seconds; concurrent encodes would just
+  // queue and make per-file progress meaningless. Updates happen via
+  // setDrafts so removing a draft mid-encode doesn't crash — we
+  // tolerate the matching draft having vanished.
+  async function runBackgroundTranscoding(initial) {
+    for (const d of initial) {
+      if (!d.transcode) continue;
+      try {
+        const result = await transcodeToMp3(d.file, (p) => {
+          setDrafts(ds => ds.map(x => x.tid === d.tid && x.transcode
+            ? { ...x, transcode: { ...x.transcode, frac: p.frac } }
+            : x));
+        });
+        setDrafts(ds => ds.map(x => x.tid === d.tid
+          ? { ...x, file: result, transcode: null }
+          : x));
+      } catch (e) {
+        console.error('transcode failed', d.file.name, e);
+        setDrafts(ds => ds.map(x => x.tid === d.tid && x.transcode
+          ? {
+              ...x,
+              transcode: {
+                state: 'failed', frac: 0,
+                error: 'Could not convert this file. It may be DRM-protected or corrupt.',
+              },
+            }
+          : x));
+      }
+    }
   }
 
   if (phase === 'pick') {
@@ -82,6 +144,7 @@ export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
         inputRef={inputRef}
         onChoose={() => inputRef.current?.click()}
         onFiles={e => onFilesPicked(Array.from(e.target.files || []))}
+        onDropFiles={(files) => onFilesPicked(files)}
         onCancel={() => navigate('library')}
       />
     );
@@ -142,7 +205,92 @@ export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
 
 /* ---------- Phase: pick ---------- */
 
-function PickPhase({ onMenu, inputRef, onChoose, onFiles, onCancel }) {
+function PickPhase({ onMenu, inputRef, onChoose, onFiles, onDropFiles, onCancel }) {
+  // dragKind: null = no drag in progress
+  //           'ok'      = supported audio file(s)
+  //           'unknown' = file with empty/unrecognised MIME (browser
+  //                       can't tell during dragover; we'll filter on
+  //                       drop instead)
+  //           'bad'     = explicitly unsupported MIME we recognise
+  // dragLabel: short description shown when bad — e.g. "image/png"
+  const [dragKind,  setDragKind]  = useState(null);
+  const [dragLabel, setDragLabel] = useState('');
+
+  // Drag-and-drop is window-level, not just the card — the user wants
+  // to drop anywhere on the viewport while in the pick phase. Counter
+  // pattern: dragenter on a child fires dragleave on the parent right
+  // after, so we track depth instead of a boolean to avoid the
+  // highlight flickering as the cursor moves across child elements.
+  //
+  // Type sniffing during dragover: browsers expose `dataTransfer.items`
+  // with MIME types but NOT filenames or contents (security). So we
+  // can early-warn on a clearly-wrong MIME (image, video, document)
+  // but not on a wrong extension with an audio MIME, or on files with
+  // empty MIME. The actual filter still runs on drop in onFilesPicked.
+  useEffect(() => {
+    let depth = 0;
+    function classify(dt) {
+      const items = dt?.items;
+      if (!items || items.length === 0) return { kind: 'unknown', label: '' };
+      let allOk = true;
+      let firstBad = null;
+      for (const it of items) {
+        if (it.kind !== 'file') continue;
+        const mime = (it.type || '').toLowerCase();
+        const isOurAudio =
+          mime === 'audio/mpeg' || mime === 'audio/mp4' || mime === 'audio/x-m4a';
+        if (isOurAudio)            { continue; }
+        if (mime === '')           { allOk = false; continue; }   // unknown — let drop decide
+        // Recognised but not ours.
+        allOk = false;
+        if (!firstBad) firstBad = mime;
+      }
+      if (firstBad) return { kind: 'bad',     label: firstBad };
+      if (allOk)    return { kind: 'ok',      label: '' };
+      return            { kind: 'unknown', label: '' };
+    }
+
+    function onWinDragEnter(e) {
+      if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
+      e.preventDefault();
+      depth += 1;
+      if (depth === 1) {
+        const c = classify(e.dataTransfer);
+        setDragKind(c.kind);
+        setDragLabel(c.label);
+      }
+    }
+    function onWinDragOver(e) {
+      if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
+      e.preventDefault();
+      // Hint the cursor: copy for accepted files, "no-drop" for ones
+      // we already know we'll reject.
+      e.dataTransfer.dropEffect = 'copy';
+    }
+    function onWinDragLeave(e) {
+      e.preventDefault();
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) { setDragKind(null); setDragLabel(''); }
+    }
+    function onWinDrop(e) {
+      e.preventDefault();
+      depth = 0;
+      setDragKind(null); setDragLabel('');
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length) onDropFiles(files);
+    }
+    window.addEventListener('dragenter', onWinDragEnter);
+    window.addEventListener('dragover',  onWinDragOver);
+    window.addEventListener('dragleave', onWinDragLeave);
+    window.addEventListener('drop',      onWinDrop);
+    return () => {
+      window.removeEventListener('dragenter', onWinDragEnter);
+      window.removeEventListener('dragover',  onWinDragOver);
+      window.removeEventListener('dragleave', onWinDragLeave);
+      window.removeEventListener('drop',      onWinDrop);
+    };
+  }, [onDropFiles]);
+
   return (
     <div>
       <Topbar
@@ -152,15 +300,19 @@ function PickPhase({ onMenu, inputRef, onChoose, onFiles, onCancel }) {
         subtitle={ACCEPTED_HINT}
         actions={<Button size="sm" variant="ghost" onClick={onCancel}>Cancel</Button>}
       />
+      {dragKind && (
+        <DragOverlay kind={dragKind} label={dragLabel}/>
+      )}
       <div style={{ padding: '28px 20px 80px', display: 'flex', justifyContent: 'center' }}>
-        <div style={{
-          width: '100%', maxWidth: 520,
-          background: 'var(--paper-00)',
-          border: '1.5px solid var(--ink-0)',
-          borderRadius: 6,
-          boxShadow: '4px 4px 0 var(--ink-0)',
-          padding: '44px 24px', textAlign: 'center',
-        }}>
+        <div
+          style={{
+            width: '100%', maxWidth: 520,
+            background: 'var(--paper-00)',
+            border: '1.5px solid var(--ink-0)',
+            borderRadius: 6,
+            boxShadow: '4px 4px 0 var(--ink-0)',
+            padding: '44px 24px', textAlign: 'center',
+          }}>
           <div style={{
             display: 'inline-flex', padding: 18,
             border: '1.5px solid var(--ink-0)', borderRadius: 4,
@@ -172,9 +324,9 @@ function PickPhase({ onMenu, inputRef, onChoose, onFiles, onCancel }) {
             fontFamily: 'var(--font-display)', letterSpacing: '-0.01em',
           }}>Pick songs to upload.</h3>
           <p style={{ margin: '0 0 14px', color: 'var(--fg-muted)', fontSize: 15, lineHeight: 1.55 }}>
-            Select one or more MP3 files from your device. We'll read the
-            artist, album, and title from each and let you clean them up
-            before they land in your library.
+            Drop songs here, or click below to pick them. We'll read
+            the artist, album, and title from each and let you clean
+            them up before they land in your library.
           </p>
           <input
             ref={inputRef}
@@ -193,7 +345,7 @@ function PickPhase({ onMenu, inputRef, onChoose, onFiles, onCancel }) {
             color: 'var(--fg-subtle)',
             letterSpacing: '0.08em', textTransform: 'uppercase',
           }}>
-            MP3 · up to {MAX_FILE_MB} MB each
+            MP3 or M4A · up to {MAX_FILE_MB} MB each
           </p>
           <div style={{
             marginTop: 24, paddingTop: 16,
@@ -201,13 +353,62 @@ function PickPhase({ onMenu, inputRef, onChoose, onFiles, onCancel }) {
             fontSize: 12, color: 'var(--fg-muted)',
             lineHeight: 1.55, textAlign: 'left',
           }}>
-            <strong style={{ color: 'var(--fg)' }}>Got iTunes purchases?</strong>{' '}
-            Convert to MP3 first — easiest on a Mac/PC using Music (or
-            iTunes for Windows): right-click a track → <em>Convert → Create
-            MP3 Version</em>. Then copy or AirDrop the resulting MP3s to
-            this device.
+            <strong style={{ color: 'var(--fg)' }}>From Apple Music or iTunes?</strong>{' '}
+            Apple keeps those songs tucked away inside their apps.
+            Right-click the song → <em>Show in Finder</em>, then drag
+            the file from there.
           </div>
         </div>
+      </div>
+    </div>
+  );
+}
+
+function DragOverlay({ kind, label }) {
+  // Colour + headline + sub by drag classification. `bad` is for MIMEs
+  // we recognise as not-ours (image, video, doc, …). `unknown` covers
+  // empty-MIME drags (folders, files with no extension) where we'll
+  // decide on drop.
+  const isBad = kind === 'bad';
+  const accent  = isBad ? 'var(--danger)' : 'var(--vermilion-0)';
+  const tint    = isBad ? 'rgba(220, 70, 70, 0.18)' : 'rgba(217, 119, 87, 0.18)';
+  const heading = kind === 'ok'      ? 'Drop to upload'
+               : kind === 'bad'     ? "We don't support that"
+               :                      'Drop to upload';
+  const sub = kind === 'bad'
+    ? `${label} files can't go on Mito. MP3 or M4A only.`
+    : (kind === 'unknown' ? "We'll check the file once you drop it." : null);
+
+  return (
+    <div style={{
+      position: 'fixed', inset: 0, zIndex: 200,
+      pointerEvents: 'none',
+      background: tint,
+      border: `4px dashed ${accent}`,
+      display: 'flex', alignItems: 'center', justifyContent: 'center',
+      padding: 16,
+    }}>
+      <div style={{
+        background: 'var(--paper-00)',
+        border: `1.5px solid var(--ink-0)`,
+        boxShadow: `5px 5px 0 var(--ink-0)`,
+        borderRadius: 6,
+        padding: '20px 28px',
+        textAlign: 'center',
+        maxWidth: 420,
+      }}>
+        <div style={{
+          fontFamily: 'var(--font-display)', fontSize: 22,
+          letterSpacing: '-0.01em',
+          color: isBad ? 'var(--danger)' : 'var(--ink-0)',
+        }}>{heading}</div>
+        {sub && (
+          <div style={{
+            marginTop: 8,
+            fontSize: 13, lineHeight: 1.5,
+            color: 'var(--fg-muted)',
+          }}>{sub}</div>
+        )}
       </div>
     </div>
   );
@@ -218,6 +419,13 @@ function PickPhase({ onMenu, inputRef, onChoose, onFiles, onCancel }) {
 function ReviewPhase({ drafts, onMenu, onBack, onCommit, onGroupPatch, onTrackPatch, onRemoveTrack }) {
   const groups = useMemo(() => groupByArtistAlbum(drafts), [drafts]);
   const totalMB = (drafts.reduce((s, d) => s + d.file.size, 0) / 1024 / 1024).toFixed(1);
+
+  // Block Upload while any file is still being transcoded. Failed
+  // transcodes also block — the user has to remove the row before
+  // committing. Counters drive the subtitle copy.
+  const busy   = drafts.filter(d => d.transcode?.state === 'busy').length;
+  const failed = drafts.filter(d => d.transcode?.state === 'failed').length;
+  const blocked = busy > 0 || failed > 0;
 
   if (drafts.length === 0) {
     return (
@@ -230,17 +438,29 @@ function ReviewPhase({ drafts, onMenu, onBack, onCommit, onGroupPatch, onTrackPa
     );
   }
 
+  // Compose the subtitle: include transcoding status when relevant.
+  let subtitle = `${drafts.length} song${drafts.length === 1 ? '' : 's'} · ${totalMB} MB · ${groups.length} group${groups.length === 1 ? '' : 's'}`;
+  if (busy   > 0) subtitle += ` · converting ${busy} to MP3…`;
+  if (failed > 0) subtitle += ` · ${failed} failed to convert`;
+
   return (
     <div>
       <Topbar
         onMenu={onMenu}
         eyebrow="Upload · step 2 of 2"
         title="Check what we read"
-        subtitle={`${drafts.length} song${drafts.length === 1 ? '' : 's'} · ${totalMB} MB · ${groups.length} group${groups.length === 1 ? '' : 's'}`}
+        subtitle={subtitle}
         actions={
           <>
             <Button size="sm" variant="ghost" onClick={onBack}>Back</Button>
-            <Button size="sm" variant="primary" onClick={onCommit}>
+            <Button size="sm" variant="primary" onClick={onCommit}
+              {...(blocked ? { style: { opacity: 0.5, pointerEvents: 'none' } } : {})}
+              title={
+                busy   > 0 ? 'Wait for the conversion to finish' :
+                failed > 0 ? 'Remove the failed conversions first' :
+                undefined
+              }
+            >
               Upload to library <Icon name="arrow-right" size={14}/>
             </Button>
           </>
@@ -306,37 +526,102 @@ function GroupCard({ group, onGroupPatch, onTrackPatch, onRemoveTrack }) {
       </div>
       <div>
         {tracks.map((t, i) => (
-          <div key={t.tid} style={{
-            display: 'grid', gridTemplateColumns: '38px 1fr 72px 28px',
-            alignItems: 'center', gap: 10,
-            padding: '10px 16px',
-            borderBottom: i === tracks.length - 1 ? 'none' : '1px solid var(--border)',
-          }}>
-            <input
-              value={t.track_number ?? ''}
-              onChange={e => onTrackPatch(t.tid, { track_number: parseIntOrNull(e.target.value) })}
-              placeholder="#"
-              style={trackInputStyle({ textAlign: 'center' })}
-            />
-            <input
-              value={t.title ?? ''}
-              onChange={e => onTrackPatch(t.tid, { title: e.target.value })}
-              placeholder={t.file.name}
-              style={trackInputStyle({ fontWeight: 500 })}
-            />
-            <span style={{
-              fontFamily: 'var(--font-mono)', fontSize: 12,
-              color: 'var(--fg-muted)', textAlign: 'right',
-            }}>{humanSize(t.file.size)}</span>
-            <button onClick={() => onRemoveTrack(t.tid)} title="Remove" style={{
-              border: 'none', background: 'transparent',
-              color: 'var(--fg-subtle)', cursor: 'pointer',
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              padding: 4,
-            }}><Icon name="x" size={14}/></button>
-          </div>
+          <TrackRow
+            key={t.tid}
+            track={t}
+            isLast={i === tracks.length - 1}
+            onTrackPatch={onTrackPatch}
+            onRemoveTrack={onRemoveTrack}
+          />
         ))}
       </div>
+    </div>
+  );
+}
+
+function TrackRow({ track: t, isLast, onTrackPatch, onRemoveTrack }) {
+  // Three rendering modes:
+  //   - transcoding busy   → progress bar replaces the title input
+  //   - transcoding failed → red error block; only the remove button works
+  //   - ready              → normal editable row
+  const tc = t.transcode;
+  const busy   = tc?.state === 'busy';
+  const failed = tc?.state === 'failed';
+
+  return (
+    <div style={{
+      display: 'grid', gridTemplateColumns: '38px 1fr 72px 28px',
+      alignItems: 'center', gap: 10,
+      padding: '10px 16px',
+      borderBottom: isLast ? 'none' : '1px solid var(--border)',
+      background: failed ? 'rgba(176, 60, 60, 0.05)' : undefined,
+    }}>
+      <input
+        value={t.track_number ?? ''}
+        onChange={e => onTrackPatch(t.tid, { track_number: parseIntOrNull(e.target.value) })}
+        placeholder="#"
+        disabled={busy || failed}
+        style={trackInputStyle({ textAlign: 'center', opacity: (busy || failed) ? 0.5 : 1 })}
+      />
+
+      {busy ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+          <span style={{
+            fontSize: 13, fontWeight: 500,
+            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            color: 'var(--fg-muted)',
+          }}>{t.title || t.file.name}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{
+              flex: 1, height: 4,
+              background: 'var(--paper-1)',
+              border: '1px solid var(--border)',
+              borderRadius: 2, overflow: 'hidden',
+            }}>
+              <div style={{
+                width: `${Math.round((tc.frac || 0) * 100)}%`,
+                height: '100%',
+                background: 'var(--vermilion-0)',
+                transition: 'width 120ms linear',
+              }}/>
+            </div>
+            <span style={{
+              fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--vermilion-1)',
+              minWidth: 80, textAlign: 'right',
+            }}>{Math.round((tc.frac || 0) * 100)}% — converting</span>
+          </div>
+        </div>
+      ) : failed ? (
+        <div style={{ minWidth: 0 }}>
+          <span style={{
+            fontSize: 13, fontWeight: 500, color: 'var(--danger)',
+            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            display: 'block',
+          }}>{t.file.name}</span>
+          <span style={{
+            fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--danger)',
+          }}>{tc.error || 'Conversion failed — remove this track to continue'}</span>
+        </div>
+      ) : (
+        <input
+          value={t.title ?? ''}
+          onChange={e => onTrackPatch(t.tid, { title: e.target.value })}
+          placeholder={t.file.name}
+          style={trackInputStyle({ fontWeight: 500 })}
+        />
+      )}
+
+      <span style={{
+        fontFamily: 'var(--font-mono)', fontSize: 12,
+        color: 'var(--fg-muted)', textAlign: 'right',
+      }}>{busy ? '…' : humanSize(t.file.size)}</span>
+
+      <button onClick={() => onRemoveTrack(t.tid)} title="Remove" style={{
+        border: 'none', background: 'transparent',
+        color: failed ? 'var(--danger)' : 'var(--fg-subtle)', cursor: 'pointer',
+        display: 'flex', alignItems: 'center', justifyContent: 'center',
+        padding: 4,
+      }}><Icon name="x" size={14}/></button>
     </div>
   );
 }

@@ -305,6 +305,18 @@ static esp_err_t bring_up_ap(void) {
 
     WEBUI_RETURN_ON_ERR(esp_wifi_start());
 
+    // Cap TX power. Default is +20 dBm (78 in 0.25 dBm units) which
+    // peaks the rail at ~500 mA on TX bursts — enough to brown the
+    // device out on battery during AP bring-up. The phone we serve
+    // is right next to the speaker, so +11 dBm (44 units) is
+    // plenty of margin and meaningfully lowers the peak draw.
+    // Must be called AFTER esp_wifi_start() per the IDF API.
+    esp_err_t txp_err = esp_wifi_set_max_tx_power(44);
+    if (txp_err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_set_max_tx_power(+11dBm): %s — running at default",
+                 esp_err_to_name(txp_err));
+    }
+
     ESP_LOGI(TAG, "AP up: SSID=\"%s%s\" open (no password), channel %d, captive=%s",
              AP_SSID_PREFIX, s_ap_suffix, AP_CHANNEL, CAPTIVE_URI);
     return ESP_OK;

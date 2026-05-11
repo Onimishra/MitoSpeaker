@@ -74,7 +74,11 @@ static void set_state(storage_state_t next) {
 
 // --------------------------- mount / filesystem ---------------------------
 
-static esp_err_t mount_sd(void) {
+// Single mount attempt. Caller wraps this in a retry loop (see
+// mount_sd_with_retry) so a transient failure — e.g. SD still
+// recovering from an under-voltage event after a Wi-Fi-induced
+// brownout — doesn't latch a hard error.
+static esp_err_t mount_sd_once(void) {
     spi_bus_config_t bus_cfg = {
         .mosi_io_num     = PIN_SD_MOSI,
         .miso_io_num     = PIN_SD_MISO,
@@ -105,13 +109,45 @@ static esp_err_t mount_sd(void) {
     err = esp_vfs_fat_sdspi_mount(STORAGE_MOUNT_POINT, &host, &slot_cfg,
                                   &mount_cfg, &s_card);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_vfs_fat_sdspi_mount: %s", esp_err_to_name(err));
+        ESP_LOGW(TAG, "esp_vfs_fat_sdspi_mount: %s", esp_err_to_name(err));
         spi_bus_free(STORAGE_SPI_HOST);
         return err;
     }
 
     sdmmc_card_print_info(stdout, s_card);
     return ESP_OK;
+}
+
+// Retry mount up to MAX attempts with increasing backoff. Targets the
+// "post-brownout reboot, SD card still settling" case observed when
+// Wi-Fi AP brings up on battery and the rail momentarily sags. After
+// MAX attempts we surface the failure to main.c which latches error
+// code 1 on the LED ring as before — so a truly missing / corrupt
+// card still shows the same red signal as before, just delayed by
+// ~3 seconds of retries.
+#define SD_MOUNT_MAX_ATTEMPTS  5
+
+static esp_err_t mount_sd(void) {
+    static const uint32_t backoff_ms[SD_MOUNT_MAX_ATTEMPTS - 1] = { 100, 250, 500, 1000 };
+    esp_err_t err = ESP_OK;
+    for (int attempt = 1; attempt <= SD_MOUNT_MAX_ATTEMPTS; attempt++) {
+        err = mount_sd_once();
+        if (err == ESP_OK) {
+            if (attempt > 1) {
+                ESP_LOGI(TAG, "SD mounted on attempt %d/%d", attempt, SD_MOUNT_MAX_ATTEMPTS);
+            }
+            return ESP_OK;
+        }
+        if (attempt < SD_MOUNT_MAX_ATTEMPTS) {
+            uint32_t delay = backoff_ms[attempt - 1];
+            ESP_LOGW(TAG, "SD mount attempt %d/%d failed (%s); retrying in %u ms",
+                     attempt, SD_MOUNT_MAX_ATTEMPTS, esp_err_to_name(err), (unsigned)delay);
+            vTaskDelay(pdMS_TO_TICKS(delay));
+        }
+    }
+    ESP_LOGE(TAG, "SD mount failed after %d attempts: %s",
+             SD_MOUNT_MAX_ATTEMPTS, esp_err_to_name(err));
+    return err;
 }
 
 static esp_err_t ensure_dir(const char *path) {

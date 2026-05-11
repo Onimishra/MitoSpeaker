@@ -26,15 +26,15 @@ it. If the two ever disagree, pins.h wins; update the table.
 |    6 | I2S_LRC          | out       | MAX98357A                |                                                    |
 |    7 | I2S_DIN          | out       | MAX98357A                |                                                    |
 |    8 | RFID_MOSI        | out       | RC522 (SPI3)             |                                                    |
-|    9 | RFID_CS          | out       | RC522 (SPI3)             |                                                    |
+|    9 | RFID_CS          | out       | RC522 (SPI3)             | Module silkscreen says `SDA` — that's the SPI CS in disguise (RC522 also supports I²C, hence the misleading label). |
 |   10 | SD_CS            | out       | microSD (SPI2)           |                                                    |
 |   11 | SD_MOSI          | out       | microSD (SPI2)           |                                                    |
 |   12 | SD_SCLK          | out       | microSD (SPI2)           |                                                    |
 |   13 | SD_MISO          | in        | microSD (SPI2)           |                                                    |
 |   14 | BTN_PREV         | in  (PU)  | Button                   | Active-low, to GND                                 |
-|   15 | ENC_A            | in        | EC11 encoder A           |                                                    |
-|   16 | ENC_B            | in        | EC11 encoder B           |                                                    |
-|   17 | ENC_BTN          | in  (PU)  | EC11 push-switch         | Active-low, to GND. **Also wired in parallel to DFR `KEY`** — pressing the encoder on a fully-off device grounds KEY → DFR enables Vout → ESP cold-boots. See "Power model" below. |
+|   15 | ENC_A            | in        | KY-040 `CLK`             | Quadrature A; encoder labels CLK/DT, internally A/B  |
+|   16 | ENC_B            | in        | KY-040 `DT`              | Quadrature B                                       |
+|   17 | ENC_BTN          | in  (PU)  | KY-040 `SW`              | Active-low, to GND. **Also wired in parallel to DFR `KEY`** — pressing the encoder on a fully-off device grounds KEY → DFR enables Vout → ESP cold-boots. See "Power model" below. |
 |   18 | RFID_MISO        | in        | RC522 (SPI3)             |                                                    |
 |   21 | RFID_SCLK        | out       | RC522 (SPI3)             |                                                    |
 |   38 | LEDS_RING        | out       | WS2812B ring (12 LEDs)   | **Power the ring from ESP 5V, not the amp rail**   |
@@ -50,41 +50,47 @@ parts) · **43, 44** (UART0 console).
 ```
                           ESP32-S3-DevKitC-1
                        ┌──────────────────────┐
-   BTN_NEXT    GPIO  4 ┤                      ├ GPIO 17 ── ENC_BTN ─┐
-   I2S_BCLK    GPIO  5 ┤                      ├ GPIO 16   ENC_B     │ (SW pin also
-   I2S_LRC     GPIO  6 ┤                      ├ GPIO 15   ENC_A     │  lands on DFR
-   I2S_DIN     GPIO  7 ┤                      ├ GPIO 14   BTN_PREV  │  KEY — see
-   RFID_MOSI   GPIO  8 ┤                      ├ GPIO 13   SD_MISO   │  note below)
-   RFID_CS     GPIO  9 ┤                      ├ GPIO 12   SD_SCLK   │
-   SD_CS       GPIO 10 ┤                      ├ GPIO 11   SD_MOSI   │
-   RFID_RST    GPIO  2 ┤                      ├ GPIO 21   RFID_SCLK │
-   BATT_ADC    GPIO  1 ┤                      ├ GPIO 18   RFID_MISO │
-                       │                      │                     │
-   POWER_KEY   GPIO 47 ┼──────── (open-drain, │                     │
-                       │   to DFR KEY, in ────┼─── DFR KEY ─────────┤
-                       │   parallel with ENC) │                     │
-                       │                      ├ GPIO 38   LEDS_RING │
-                       │    GPIO 48 = on-board LED                  │
-                       └──────────────────────┘                     │
-                                                                    │
-                              GND ──────────────── encoder common ──┘
-                              (pressing encoder grounds ENC_BTN + KEY simultaneously)
+   BTN_NEXT    GPIO  4 ┤                      ├ GPIO 17 ── KY-040 SW ┐
+   I2S_BCLK    GPIO  5 ┤                      ├ GPIO 16   KY-040 DT  │ (SW pin also
+   I2S_LRC     GPIO  6 ┤                      ├ GPIO 15   KY-040 CLK │  lands on DFR
+   I2S_DIN     GPIO  7 ┤                      ├ GPIO 14   BTN_PREV   │  KEY — see
+   RFID_MOSI   GPIO  8 ┤                      ├ GPIO 13   SD_MISO    │  note below)
+   RFID_CS     GPIO  9 ┤                      ├ GPIO 12   SD_SCLK    │
+   SD_CS       GPIO 10 ┤                      ├ GPIO 11   SD_MOSI    │
+   RFID_RST    GPIO  2 ┤                      ├ GPIO 21   RFID_SCLK  │
+   BATT_ADC    GPIO  1 ┤                      ├ GPIO 18   RFID_MISO  │
+                       │                      │                      │
+   POWER_KEY   GPIO 47 ┼──────── (open-drain, │                      │
+                       │   to DFR KEY, in ────┼─── DFR KEY ──────────┤
+                       │   parallel with ENC) │                      │
+                       │                      ├ GPIO 38   LEDS_RING  │
+                       │    GPIO 48 = on-board LED                   │
+                       └──────────────────────┘                      │
+                                                                     │
+                              GND ──────────────── KY-040 GND ───────┘
+                              (pressing the knob shorts SW → GND internally,
+                               pulling both ESP GPIO 17 and DFR KEY low)
 
    MAX98357A  ──── I2S bus (BCLK/LRC/DIN) + GND + 5V (see power note)
    microSD    ──── SPI2  (CS/MOSI/SCLK/MISO) + GND + 3V3
-   RC522      ──── SPI3  (CS/MOSI/SCLK/MISO/RST) + GND + 3V3
+   RC522      ──── SPI3 + GND + 3V3. Module silkscreen → wire to:
+                     SDA→GPIO 9 (this IS the CS pin, despite the I²C-style label)
+                     SCK→GPIO 21 · MOSI→GPIO 8 · MISO→GPIO 18 · RST→GPIO 2
+                     IRQ unconnected
    WS2812 ring ─── DATA on GPIO 38 + GND + 5V  (ESP 5V, NOT amp rail)
    Buttons    ──── each pin to GND through the switch (internal pull-up)
-   Encoder    ──── A/B to GPIO 15/16, SW to BOTH GPIO 17 AND DFR KEY, common to GND
-   DFR1026    ──── KEY pad to GPIO 47 (open-drain) AND encoder SW,
+   KY-040     ──── CLK→GPIO 15 · DT→GPIO 16 · SW→BOTH GPIO 17 AND DFR KEY
+                   GND→ground · VCC unconnected (we use ESP's internal pull-ups)
+   DFR1026    ──── KEY pad to GPIO 47 (open-drain) AND KY-040 SW,
                    5V OUT to ESP VIN + amp rail (split)
 ```
 
-### Encoder ↔ KEY parallel wire
+### KY-040 SW ↔ DFR KEY parallel wire
 
-The encoder's SW pin lands on two places at once: GPIO 17 (firmware reads it
-for play/pause, hold gestures, chord detection) and DFR1026's `KEY` pad
-(DFR's own "power button" input). Four behaviours from this one wire:
+The KY-040's `SW` pin lands on two places at once: ESP GPIO 17 (firmware
+reads it for play/pause, hold gestures, chord detection) and DFR1026's
+`KEY` pad (DFR's own "power button" input). Four behaviours from this
+one wire:
 
 - **Device fully off + battery**: DFR has cut its rail, ESP32 is unpowered.
   Encoder press grounds KEY → DFR enables Vout → ESP cold-boots. Encoder is
@@ -104,9 +110,28 @@ GPIO 47 MUST be open-drain (`GPIO_MODE_OUTPUT_OD`). Push-pull driving HIGH
 while the encoder is simultaneously grounding KEY would short the output
 driver to GND through the switch.
 
+#### Phantom-click suppression (firmware)
+
+The 100 ms keep-alive pulse on GPIO 47 also pulls SW low — and from
+GPIO 17's perspective that's electrically indistinguishable from a
+real button press. The iot_button library reports a CLICK ~180 ms
+after the pulse releases, which would silently toggle play/pause
+every 20 s.
+
+The proper fix is hardware: a Schottky diode (anode at KEY, cathode at
+SW) decouples the directions so the keep-alive pulse can't propagate
+into SW. We don't have one in the current build, so [`power.c`](src/power/power.c)
+exposes `power_keepalive_pulse_active()` — true while the pulse is
+asserted plus a 300 ms tail covering the iot_button release-debounce
+— and [`controls.c`](src/controls/controls.c) drops `MSG_ENC_SHORT_PRESS`
+when the flag is up. Side effect: a real human tap whose CLICK lands
+inside the ~400 ms window per 20 s cycle (≈2 % of the time) is also
+dropped — recoverable by tapping again. Drop the suppression as soon
+as a diode is in the BOM.
+
 ### Power rails (important)
 
-Three issues caught during bring-up, worth burning into the wiring plan:
+Four issues caught during bring-up, worth burning into the wiring plan:
 
 1. **MAX98357A crackle**: sharing a 5 V rail with the ESP32 couples
    switching noise into the audio amp. Phone-charger A/B test showed
@@ -122,6 +147,25 @@ Three issues caught during bring-up, worth burning into the wiring plan:
    and the DFR is in charging mode. This is why firmware uses ESP32
    deep sleep as the "off" state rather than relying on the DFR's
    long-press-to-off — with USB attached, that path wouldn't fire.
+4. **Wi-Fi TX brownout on battery.** Bringing up the AP draws ~500 mA
+   peaks on TX bursts. With nothing buffering the ESP's 5 V rail the
+   sag triggers the brownout detector and resets the device, which
+   in turn leaves the SD card mid-recovery so the post-reset boot
+   often fails to mount it (latches error code 1). Two mitigations,
+   both in place:
+   - Firmware caps Wi-Fi TX power at +11 dBm
+     (`esp_wifi_set_max_tx_power(44)` in `webui.c`) — phone is a meter
+     away, full power isn't needed, and the lower peak is enough on
+     its own to keep a healthy rail from sagging.
+   - Storage retries SD mount up to 5 times with backoff before
+     latching the error, so a one-shot post-brownout failure recovers
+     on its own.
+
+   Hardware-side fix for production: drop a local **100 µF electrolytic
+   + 100 nF ceramic** on the ESP32's 5 V input. During pre-production
+   bring-up the MAX98357A's own 470 µF was incidentally buffering the
+   ESP rail by proximity; rerouting cleaned-up the amp wiring removed
+   that backstop and exposed the issue.
 
 ## Build / flash
 
@@ -144,4 +188,5 @@ user-visible ring animation is ~800 ms (effectively instant, UX-wise).
   startup order, persistence model.
 - [`PLAN.md`](PLAN.md) — phase-by-phase status ledger.
 - [`BOM.md`](BOM.md) — parts list.
-- [`webui/README.md`](webui/README.md) — static web-UI source + local dev.
+- [`webui-src/README.md`](webui-src/README.md) — management SPA source (React + Vite) + local dev.
+- [`webui/captive.html`](webui/captive.html) — tiny landing page served inside the iOS / Android captive-portal sandbox; hands the user off to their real browser.

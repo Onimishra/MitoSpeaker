@@ -208,6 +208,15 @@ static esp_err_t i2s_init(void) {
 // rate from what the peripheral is running at. MAX98357A output stays at
 // 16-bit stereo regardless of source (mono frames are expanded before write).
 static void i2s_reconfigure_for(uint32_t rate, uint8_t chans) {
+    // Belt-and-suspenders: i2s_channel_reconfig_std_clock divides by
+    // `rate` internally, so a 0 here would crash. Callers are
+    // expected to validate frame info before getting here, but reject
+    // defensively too — MP3 resyncs after a mid-track seek
+    // occasionally return ERR_MP3_NONE with garbage frame info.
+    if (rate == 0 || chans == 0) {
+        ESP_LOGW(TAG, "ignoring i2s reconfig with rate=%u chans=%u", (unsigned)rate, chans);
+        return;
+    }
     if (rate == s_current_rate && chans == s_current_chans) return;
     ESP_LOGI(TAG, "I2S reconfig: %u Hz %u ch", (unsigned)rate, chans);
     bool was_enabled = s_i2s_enabled;
@@ -401,6 +410,25 @@ static bool decode_one_frame(void) {
 
     MP3FrameInfo fi;
     MP3GetLastFrameInfo(s_mp3, &fi);
+
+    // Helix sometimes returns ERR_MP3_NONE on a frame whose header was
+    // corrupted by a mid-stream resync (we landed on what looked like
+    // a sync word but wasn't a real frame — common right after the
+    // CBR seek that handle_play does for resume_mode=POSITION). The
+    // reported sample rate / channels can be 0, which would divide by
+    // zero inside i2s_channel_reconfig_std_clock. Treat as a soft
+    // resync — drop a byte and try again instead of trusting garbage
+    // frame info.
+    if (fi.samprate <= 0 || fi.nChans <= 0 || fi.outputSamps <= 0) {
+        ESP_LOGW(TAG, "MP3 frame info invalid (rate=%d ch=%d samps=%d), resyncing",
+                 fi.samprate, fi.nChans, fi.outputSamps);
+        if (s_bytes_in > 0) {
+            memmove(s_inbuf, s_inbuf + 1, s_bytes_in - 1);
+            s_bytes_in--;
+        }
+        return true;
+    }
+
     i2s_reconfigure_for((uint32_t)fi.samprate, (uint8_t)fi.nChans);
 
     int samples = fi.outputSamps;  // total samples in s_pcm (interleaved if stereo)

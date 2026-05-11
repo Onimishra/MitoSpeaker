@@ -17,6 +17,7 @@
 #include "bus.h"
 #include "messages.h"
 #include "pins.h"
+#include "power.h"  // power_keepalive_pulse_active() — see below
 
 #include "esp_check.h"
 #include "esp_err.h"
@@ -215,6 +216,19 @@ static void handle_hw_event(const ctrl_event_t *ev) {
             if (s_state == CTRL_NORMAL) publish_simple(MSG_BTN_PREV_PRESSED);
             break;
         case CE_BTN_ENC_CLICK:
+            // The encoder SW pin is wired in parallel to the DFR1026's
+            // KEY pad (so the knob can power the device on from a
+            // fully-off state). With no diode decoupling the two,
+            // power/'s 100 ms keep-alive pulse on KEY also drives SW
+            // low, and iot_button reports it as a real click. Drop the
+            // event whenever a keep-alive pulse is in flight (or just
+            // ended) — power.c sets a small post-pulse window around
+            // its pulse that's wide enough to capture the
+            // release-debounced CLICK event.
+            if (power_keepalive_pulse_active()) {
+                ESP_LOGD(TAG, "encoder click suppressed: keep-alive pulse phantom");
+                break;
+            }
             if (s_state == CTRL_NORMAL) publish_simple(MSG_ENC_SHORT_PRESS);
             break;
 

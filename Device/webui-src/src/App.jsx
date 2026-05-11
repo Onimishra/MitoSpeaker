@@ -86,6 +86,17 @@ export default function App() {
   // SPA silently freeze when the next poll / request times out.
   const [exited, setExited] = useState(false);
 
+  // Exit handler — owned here (rather than on the Settings page) so
+  // the same callback wires into the persistent sidebar button. Both
+  // success and "socket died mid-response" mean the AP is going down,
+  // so we always advance to the Farewell screen.
+  const handleExit = useCallback(async () => {
+    if (!confirm('Leave management mode? Mito turns its WiFi off and this page stops working.')) return;
+    try { await api.exit(); }
+    catch (e) { console.log('exit:', e); }
+    setExited(true);
+  }, []);
+
   // --- fetchers ---
   const refresh = useCallback(async () => {
     try {
@@ -174,6 +185,7 @@ export default function App() {
           setView={setView}
           playlists={playlists}
           currentCard={currentCard}
+          onExit={handleExit}
           open={drawerOpen}
           onClose={() => setDrawerOpen(false)}
         />
@@ -219,7 +231,6 @@ export default function App() {
           {route.view === 'settings' && (
             <SettingsView
               onMenu={() => setDrawerOpen(true)}
-              onExited={() => setExited(true)}
             />
           )}
         </main>

@@ -108,6 +108,29 @@ export function PlaylistDetail({
     } catch (e) { alertFail('remove track', e); }
   }
 
+  // Move a track up (delta=-1) or down (delta=+1) one slot. Optimistic:
+  // we update local state immediately so the row appears to move on
+  // tap, then PATCH in the background. Tap-and-revert is rare enough
+  // that we just refetch on failure rather than tracking previous
+  // ordering. If the user taps multiple times fast, the optimistic
+  // updates stack and the server sees one PATCH per tap — fine over
+  // localhost / 192.168.4.1 / dev mock alike.
+  async function onMoveTrack(trackId, delta) {
+    const idx = playlist.tracks.indexOf(trackId);
+    if (idx < 0) return;
+    const newIdx = idx + delta;
+    if (newIdx < 0 || newIdx >= playlist.tracks.length) return;
+    const next = [...playlist.tracks];
+    [next[idx], next[newIdx]] = [next[newIdx], next[idx]];
+    setPlaylist(p => ({ ...p, tracks: next }));
+    try {
+      await api.setPlaylistTracks(playlist.id, next);
+    } catch (e) {
+      await reloadAfterMutation();
+      alertFail('reorder track', e);
+    }
+  }
+
   async function onChangeConfig(patch) {
     try {
       await api.patchPlaylist(playlist.id, { config: { ...playlist.config, ...patch } });
@@ -265,7 +288,7 @@ export function PlaylistDetail({
           {count === 0 ? (
             <EmptyPlaylistPanel onAddTracks={() => setPicker(true)}/>
           ) : (
-            <Tracklist tracks={resolvedTracks} onRemove={onRemoveTrack}/>
+            <Tracklist tracks={resolvedTracks} onRemove={onRemoveTrack} onMove={onMoveTrack}/>
           )}
           {missingCount > 0 && (
             <div style={{
@@ -321,10 +344,13 @@ function EmptyPlaylistPanel({ onAddTracks }) {
   );
 }
 
-function Tracklist({ tracks, onRemove }) {
+function Tracklist({ tracks, onRemove, onMove }) {
+  // Last column hosts three small buttons (up / down / remove).
+  // ~26px each + 4px gap = 86px on desktop, tightened to ~80px on
+  // mobile via the .tracklist-row override in app.css.
   const rowGrid = {
     display: 'grid',
-    gridTemplateColumns: '34px 1fr minmax(120px, 200px) 60px 28px',
+    gridTemplateColumns: '34px 1fr minmax(120px, 200px) 60px 86px',
     gap: 12,
     alignItems: 'center',
   };
@@ -342,41 +368,68 @@ function Tracklist({ tracks, onRemove }) {
         <span style={{ textAlign: 'right' }}>Time</span>
         <span/>
       </div>
-      {tracks.map((t, i) => (
-        // Compound key: if the playlist's track_ids array contains a
-        // duplicate (shouldn't happen after the dedup in
-        // content_replace_playlist_tracks / setPlaylistTracks, but
-        // could in legacy data) React would otherwise collapse both
-        // rows into one visible row. Index disambiguates.
-        <div key={`${t.id}-${i}`} className="tracklist-row" style={{
-          ...rowGrid,
-          padding: '10px 14px',
-          borderBottom: i === tracks.length - 1 ? 'none' : '1px solid var(--border)',
-          fontSize: 14,
-        }}>
-          <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--fg-subtle)' }}>
-            {String(i + 1).padStart(2, '0')}
-          </span>
-          <span style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {t.title || <em style={{ color: 'var(--fg-subtle)' }}>Untitled</em>}
-          </span>
-          <span className="col-artist" style={{
-            color: 'var(--fg-muted)',
-            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+      {tracks.map((t, i) => {
+        const isFirst = i === 0;
+        const isLast  = i === tracks.length - 1;
+        return (
+          // Compound key: if the playlist's track_ids array contains a
+          // duplicate (shouldn't happen after the dedup in
+          // content_replace_playlist_tracks / setPlaylistTracks, but
+          // could in legacy data) React would otherwise collapse both
+          // rows into one visible row. Index disambiguates.
+          <div key={`${t.id}-${i}`} className="tracklist-row" style={{
+            ...rowGrid,
+            padding: '10px 14px',
+            borderBottom: isLast ? 'none' : '1px solid var(--border)',
+            fontSize: 14,
           }}>
-            {t.artist || '—'}
-          </span>
-          <span style={{ textAlign: 'right', fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--fg-muted)' }}>
-            {fmtDuration(t.duration_ms)}
-          </span>
-          <button onClick={() => onRemove(t.id)} title="Remove from playlist" style={{
-            border: 'none', background: 'transparent',
-            color: 'var(--fg-subtle)', cursor: 'pointer',
-            display: 'flex', alignItems: 'center', justifyContent: 'flex-end',
-          }}><Icon name="x" size={14}/></button>
-        </div>
-      ))}
+            <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--fg-subtle)' }}>
+              {String(i + 1).padStart(2, '0')}
+            </span>
+            <span style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {t.title || <em style={{ color: 'var(--fg-subtle)' }}>Untitled</em>}
+            </span>
+            <span className="col-artist" style={{
+              color: 'var(--fg-muted)',
+              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            }}>
+              {t.artist || '—'}
+            </span>
+            <span style={{ textAlign: 'right', fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--fg-muted)' }}>
+              {fmtDuration(t.duration_ms)}
+            </span>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 4 }}>
+              <RowBtn icon="chevron-up"   title="Move up"   disabled={isFirst} onClick={() => onMove(t.id, -1)}/>
+              <RowBtn icon="chevron-down" title="Move down" disabled={isLast}  onClick={() => onMove(t.id, +1)}/>
+              <RowBtn icon="x"            title="Remove from playlist" onClick={() => onRemove(t.id)}/>
+            </div>
+          </div>
+        );
+      })}
     </div>
+  );
+}
+
+function RowBtn({ icon, title, disabled, onClick }) {
+  return (
+    <button
+      onClick={onClick}
+      title={title}
+      disabled={disabled}
+      style={{
+        width: 26, height: 26,
+        border: '1px solid var(--border)',
+        background: 'var(--paper-00)',
+        borderRadius: 3,
+        padding: 0,
+        cursor: disabled ? 'default' : 'pointer',
+        display: 'flex', alignItems: 'center', justifyContent: 'center',
+        color: disabled ? 'var(--fg-disabled)' : 'var(--fg-subtle)',
+        opacity: disabled ? 0.4 : 1,
+      }}
+    >
+      <Icon name={icon} size={14}/>
+    </button>
   );
 }
 

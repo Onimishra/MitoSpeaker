@@ -172,6 +172,17 @@ static TickType_t   s_web_start_tick;
 // we wait for the DFR to cut power).
 static bool         s_shutdown_fade_halted = false;
 
+// Refresh-gating flag. Set whenever the ring's visual state needs to be
+// pushed to the strip — on a state transition, on a brightness change,
+// when entering the SHUTDOWN_FADE-halted condition, etc. Animated
+// states render every tick regardless (s_ring_dirty is moot for them);
+// static states (OFF, ERROR, halted SHUTDOWN_FADE) only refresh when
+// dirty, which avoids spamming an 800 kHz WS2812 frame onto the data
+// line 33×/s when nothing visually changed. That continuous frame
+// transmission was the dominant audible-noise source coupling into
+// the amp through GND bounce — gating it killed ~80 % of the crackle.
+static bool         s_ring_dirty = true;   // force first frame
+
 static const char *state_name(ring_state_t s) {
     switch (s) {
         case RING_OFF:               return "OFF";
@@ -203,6 +214,7 @@ static void try_enter(ring_state_t next, phase_t ph, uint32_t duration_ms) {
     s_phase             = ph;
     s_phase_start_tick  = xTaskGetTickCount();
     s_phase_duration_ms = duration_ms;
+    s_ring_dirty        = true;
 }
 
 // --------------------------- message handlers ---------------------------
@@ -230,6 +242,7 @@ static void handle_web_mode_pulse(void) {
         ESP_LOGI(TAG, "ring %s -> WEB_PULSE", state_name(s_ring_state));
         s_ring_state     = RING_WEB_PULSE;
         s_web_start_tick = xTaskGetTickCount();
+        s_ring_dirty     = true;
     }
 }
 
@@ -247,6 +260,7 @@ static void handle_shutdown_cancel(void) {
     if (s_ring_state == RING_SHUTDOWN_PRIMING) {
         ESP_LOGI(TAG, "ring SHUTDOWN_PRIMING -> OFF (cancelled)");
         s_ring_state = RING_OFF;
+        s_ring_dirty = true;
     }
 }
 
@@ -265,6 +279,7 @@ static void handle_clear(void) {
     if (s_ring_state == RING_ERROR) return;
     ESP_LOGI(TAG, "ring %s -> OFF", state_name(s_ring_state));
     s_ring_state = RING_OFF;
+    s_ring_dirty = true;
 }
 
 static void handle_error(uint8_t code) {
@@ -275,6 +290,7 @@ static void handle_error(uint8_t code) {
     s_error_code = code;
     ESP_LOGE(TAG, "entering ERROR state (code %u, latched until reboot)", (unsigned)code);
     s_ring_state = RING_ERROR;  // skip priority check; error wins unconditionally
+    s_ring_dirty = true;
 }
 
 // --------------------------- animation ticking ---------------------------
@@ -326,10 +342,12 @@ static void advance_phase_if_due(void) {
                 // re-enter this case on every tick.
                 ESP_LOGI(TAG, "ring SHUTDOWN_FADE complete; waiting for power cut");
                 s_shutdown_fade_halted = true;
+                s_ring_dirty           = true;   // last frame at zero, then go quiet
                 return;  // skip the phase_start_tick reset below
             }
             ESP_LOGI(TAG, "ring %s -> OFF", state_name(s_ring_state));
             s_ring_state = RING_OFF;
+            s_ring_dirty = true;
             break;
     }
     s_phase_start_tick = xTaskGetTickCount();
@@ -485,10 +503,38 @@ static void render_shutdown_fade(float fade) {
     }
 }
 
+// Animated states need a fresh frame every tick (fade envelopes, breath
+// pulse, fill animation). Static states are visually constant and only
+// need to be pushed when something changes — the dirty flag handles
+// those. Keeping the data line silent between meaningful frames
+// massively reduces the audible noise the WS2812 800 kHz signalling
+// otherwise couples into the amp.
+static bool ring_state_is_animated(ring_state_t s) {
+    switch (s) {
+        case RING_OFF:               return false;   // black, doesn't change
+        case RING_ERROR:             return false;   // static red pattern
+        case RING_SHUTDOWN_FADE:     return !s_shutdown_fade_halted;  // fading then static
+        case RING_BOOT_PREVIEW:
+        case RING_VOLUME_SHOW:
+        case RING_TRACK_SHOW:
+        case RING_WEB_PULSE:
+        case RING_SHUTDOWN_PRIMING:  return true;
+    }
+    return false;
+}
+
 static void render_ring(void) {
+    bool animated = ring_state_is_animated(s_ring_state);
+    // Skip the entire render+refresh if nothing visual has changed.
+    // Animated states fall through and refresh every tick.
+    if (!animated && !s_ring_dirty) return;
+
     switch (s_ring_state) {
         case RING_OFF:
+            // led_strip_clear() also calls led_strip_refresh() internally,
+            // so the all-zeros frame goes out exactly once per dirty cycle.
             led_strip_clear(s_ring);
+            s_ring_dirty = false;
             return;
         case RING_ERROR:
             render_error();
@@ -511,6 +557,7 @@ static void render_ring(void) {
             break;
     }
     led_strip_refresh(s_ring);
+    s_ring_dirty = false;
 }
 
 // Debug LED: precedence is
@@ -590,6 +637,7 @@ static void handle_set_max_brightness(uint8_t pct) {
              (unsigned)s_max_brightness_percent, (unsigned)pct);
     s_max_brightness_percent = pct;
     save_max_brightness_to_nvs(pct);
+    s_ring_dirty = true;   // re-render with new cap (matters for ERROR's static frame)
 }
 
 static void on_msg(const msg_t *m) {

@@ -1,5 +1,7 @@
-// SettingsView — the two settings the firmware exposes today
-// (LED brightness + idle shutdown timeout) + exit action.
+// SettingsView — the device settings the firmware exposes today:
+// LED brightness, max-volume cap, and idle shutdown timeout.
+// (Exit lives in the persistent sidebar — it needs to be visible
+// on every view, not buried behind a Settings tab visit.)
 //
 // Changes are optimistic-then-persisted: the slider / select moves
 // to the new value locally, and we PATCH /api/settings in the
@@ -9,7 +11,6 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { Topbar } from '../components/Topbar.jsx';
-import { Button, Eyebrow, Icon } from '../components/Primitives.jsx';
 import { api, ApiError } from '../api.js';
 
 // Idle-timeout choices. 0 = disabled.
@@ -25,7 +26,7 @@ const IDLE_CHOICES = [
 const LED_DEBOUNCE_MS = 300;
 const VOL_DEBOUNCE_MS = 300;
 
-export function SettingsView({ onMenu, onExited }) {
+export function SettingsView({ onMenu }) {
   const [status,  setStatus]  = useState('loading'); // loading | ready | error
   const [error,   setError]   = useState(null);
   const [serverS, setServerS] = useState(null);      // last known server state
@@ -114,20 +115,6 @@ export function SettingsView({ onMenu, onExited }) {
     }
   }
 
-  async function exit() {
-    if (!confirm('Exit management mode? The device returns to idle and this page stops responding.')) return;
-    try {
-      await api.exit();
-    } catch (e) {
-      // Expected on real device — the socket often dies mid-response
-      // as the AP tears down. Dev mock: silent.
-      console.log('exit:', e);
-    }
-    // Whether the request 204'd or the socket died mid-response, the
-    // AP is on its way down. Hand off to the farewell screen.
-    onExited?.();
-  }
-
   if (status === 'loading') {
     return <>
       <Topbar onMenu={onMenu} eyebrow="Settings" title="Device"/>
@@ -177,15 +164,6 @@ export function SettingsView({ onMenu, onExited }) {
           saving={savingKey === 'idle'}
         >
           <IdleSelect value={idle} onChange={onIdleChange}/>
-        </SettingCard>
-
-        <SettingCard
-          title="Exit management mode"
-          sub="Tears down the Wi-Fi AP and returns the device to its idle state. This page stops responding the moment you click."
-        >
-          <Button variant="primary" onClick={exit}>
-            <Icon name="arrow-right" size={14}/> Exit now
-          </Button>
         </SettingCard>
 
         <AboutFooter/>

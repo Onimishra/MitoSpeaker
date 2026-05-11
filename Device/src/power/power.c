@@ -86,6 +86,18 @@
 // a button press but nowhere near the ≥10 s long-press threshold.
 #define KEEPALIVE_INTERVAL_MS   20000
 #define KEEPALIVE_PULSE_MS        100
+// Tail window after the pulse goes high again, during which the
+// iot_button library's CLICK event for the phantom press lands.
+// Library waits for its single-click verification timeout (~150-200
+// ms default) after the release before declaring a click — earlier
+// 80 ms tail was too short and the phantom click slipped through.
+// 300 ms covers it with margin. Total suppressed window per pulse =
+// 100 ms (pulse) + 300 ms (tail) = 400 ms per 20 s cycle = 2 %.
+// Worst case: a real human click whose CLICK event lands inside the
+// window is also dropped — recoverable by tapping again.
+#define KEEPALIVE_SUPPRESS_TAIL_MS 300
+
+static volatile bool s_keepalive_active = false;
 #define KEEPALIVE_TASK_STACK    2048
 #define KEEPALIVE_TASK_PRIO        2
 
@@ -124,10 +136,23 @@ static void keepalive_task(void *arg) {
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(KEEPALIVE_INTERVAL_MS));
         if (s_state == POWER_SHUTTING_DOWN) continue;
+        // Raise the suppression flag BEFORE driving the pulse so the
+        // controls/ task can never see a phantom click without seeing
+        // the flag first.
+        s_keepalive_active = true;
         gpio_set_level(PIN_POWER_KEY, PIN_POWER_KEY_ACTIVE_LEVEL);
         vTaskDelay(pdMS_TO_TICKS(KEEPALIVE_PULSE_MS));
         gpio_set_level(PIN_POWER_KEY, PIN_POWER_KEY_RELEASED_LEVEL);
+        // Keep the flag up across the iot_button release-debounce
+        // window so the CLICK event lands while we're still
+        // suppressing.
+        vTaskDelay(pdMS_TO_TICKS(KEEPALIVE_SUPPRESS_TAIL_MS));
+        s_keepalive_active = false;
     }
+}
+
+bool power_keepalive_pulse_active(void) {
+    return s_keepalive_active;
 }
 
 // --------------------------- panic watchdog ---------------------------

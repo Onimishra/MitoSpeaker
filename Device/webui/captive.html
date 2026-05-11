@@ -178,9 +178,12 @@
   // 192.168.4.1 in a normal browser, the generic instruction still
   // makes sense.
   var ua = navigator.userAgent || '';
+  var platform = navigator.platform || '';
   var isIos = /iPad|iPhone|iPod/.test(ua) ||
-              (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+              (platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   var isAndroid = /Android/.test(ua);
+  var isMac     = !isIos && /Mac/.test(platform);
+  var isMobile  = isIos || isAndroid;
   var instr;
   if (isIos) {
     instr = 'Tap <strong>Cancel</strong> at the top-left, choose ' +
@@ -194,6 +197,16 @@
   }
   document.getElementById('dismiss').innerHTML =
     '<strong>Step 2.</strong> ' + instr;
+
+  // Hint shown when the clipboard API isn't available or fails. The
+  // address is auto-selected on focus, so the hint just tells the user
+  // how to actually copy it. On http://192.168.4.1 the clipboard API
+  // fails the secure-context check even on desktop browsers, so this
+  // hint really does fire on PCs too — not just inside the captive
+  // sandbox on phones.
+  var copyHint = isMobile
+    ? 'Long-press the address \u2192 Copy'
+    : 'Press ' + (isMac ? '\u2318' : 'Ctrl') + '+C to copy the selected text';
 
   // Auto-select on focus so a single tap exposes the system Copy menu
   // even if the clipboard API is gated.
@@ -236,10 +249,10 @@
             btn.textContent = 'Copy';
           }, 1800);
         }).catch(function () {
-          if (hint) hint.textContent = 'Long-press the address \u2192 Copy';
+          if (hint) hint.textContent = copyHint;
         });
       } else {
-        if (hint) hint.textContent = 'Long-press the address \u2192 Copy';
+        if (hint) hint.textContent = copyHint;
       }
     });
   }
