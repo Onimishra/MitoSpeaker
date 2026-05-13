@@ -125,26 +125,31 @@ static void i2s_preload_silence(void) {
 // them to reach the amp, before disabling. i2s_channel_write returns once
 // the driver has accepted the bytes — which may still leave them in an
 // intermediate queue rather than in the DMA's own descriptors. A
-// vTaskDelay for one full pool's duration guarantees DMA has physically
+// vTaskDelay for the full pool's duration guarantees DMA has physically
 // clocked out any prior content to the amp before we stop the LRC clock.
-// Without this extra wait, ~1 ms of stale audio can leak through on the
-// next re-enable because disable freezes non-zero descriptor contents.
+//
+// Pool size is dma_desc_num(8) × dma_frame_num(512) frames = 4096 frames =
+// ~93 ms @ 44.1 kHz stereo. We push 3× that in silence so that even if
+// some writes time out or take a slow path, there's still enough silence
+// queued to fully overwrite every descriptor before disable. Then wait
+// 2× pool duration so the silence has time to actually clock out — that
+// extra margin is what kills the "last frame loops once or twice"
+// artifact at the end of every track / pause / web-mode entry: the DMA
+// was being disabled while real-audio descriptors were still on screen.
 static void i2s_flush_to_silence(void) {
     static const int16_t silence[256] = {0};   // 512 B; re-used across calls
-    // Fill the queue with one pool's worth of zeros (~16 KB @ 16-bit stereo).
-    for (int i = 0; i < 36; i++) {
+    // Push ~280 ms of zeros (3× pool). Each iteration writes one chunk
+    // of 256 int16 = 128 stereo frames ≈ 2.9 ms at 44.1 kHz.
+    for (int i = 0; i < 96; i++) {
         size_t written = 0;
         if (i2s_channel_write(s_i2s, silence, sizeof(silence), &written,
                               pdMS_TO_TICKS(200)) != ESP_OK) break;
         if (written == 0) break;
     }
-    // Now wait for DMA to actually clock those zeros out. One DMA pool is
-    // dma_desc_num(8) × dma_frame_num(512) frames / sample_rate, which at
-    // 44.1 kHz is ~93 ms; 120 ms covers that with margin. At lower sample
-    // rates this is a little short of a full pool, but it's still enough
-    // to displace whatever small residue is in the I2S TX FIFO by the
-    // time we cut the clock.
-    vTaskDelay(pdMS_TO_TICKS(120));
+    // Wait long enough for the silence to clock all the way through to
+    // the amp. 2× pool duration so the tail descriptors get refreshed
+    // and emitted before we cut the clock.
+    vTaskDelay(pdMS_TO_TICKS(200));
 }
 
 // Toggle the I2S peripheral to match the desired state. On transitions we
@@ -153,8 +158,13 @@ static void i2s_flush_to_silence(void) {
 //            content from the previous session.
 //   disable: write zeros through and wait for them to drain to the amp, so
 //            the last thing the amp hears before LRC stops is silence, not
-//            a cut-off mid-sample.
-// Either transition takes ~100 ms; that cost buys us clean audio boundaries.
+//            a cut-off mid-sample. We then ALSO call preload_silence while
+//            the channel is disabled — that overwrites the descriptor
+//            contents directly (bypassing the queue) so any descriptor
+//            that didn't get refreshed during the flush is now silence
+//            too. Belt-and-suspenders against the "last frame loops"
+//            artifact.
+// Either transition takes ~300 ms; that cost buys clean audio boundaries.
 static void i2s_set_enabled(bool enable) {
     if (s_i2s_enabled == enable) return;
     if (enable) {
@@ -163,6 +173,12 @@ static void i2s_set_enabled(bool enable) {
     } else {
         i2s_flush_to_silence();
         ESP_ERROR_CHECK(i2s_channel_disable(s_i2s));
+        // While disabled, overwrite every descriptor with silence
+        // directly. Next enable will preload again — that's fine, it's
+        // idempotent. This second silencing step is what guarantees
+        // the next enable doesn't have any stale samples lurking in
+        // a descriptor that the flush didn't reach.
+        i2s_preload_silence();
     }
     s_i2s_enabled = enable;
 }
@@ -207,18 +223,34 @@ static esp_err_t i2s_init(void) {
 // Reconfigure I2S clock if the current frame reports a different sample
 // rate from what the peripheral is running at. MAX98357A output stays at
 // 16-bit stereo regardless of source (mono frames are expanded before write).
+// Whitelist of sample rates an MP3 frame can legally declare per spec
+// (MPEG-1/2/2.5 Layer III). Anything outside this set in an
+// MP3FrameInfo is a desync artifact — Helix returned ERR_MP3_NONE on
+// a "sync word" that wasn't really an MP3 frame header. Locking I2S
+// to that rate would play subsequent valid frames at the wrong
+// speed; reject so the upstream resync path runs instead.
+static bool is_valid_mp3_rate(uint32_t r) {
+    switch (r) {
+        case 8000: case 11025: case 12000:
+        case 16000: case 22050: case 24000:
+        case 32000: case 44100: case 48000:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static void i2s_reconfigure_for(uint32_t rate, uint8_t chans) {
     // Belt-and-suspenders: i2s_channel_reconfig_std_clock divides by
-    // `rate` internally, so a 0 here would crash. Callers are
-    // expected to validate frame info before getting here, but reject
-    // defensively too — MP3 resyncs after a mid-track seek
-    // occasionally return ERR_MP3_NONE with garbage frame info.
-    if (rate == 0 || chans == 0) {
+    // `rate` internally, so a 0 here would crash. Reject anything
+    // outside the MP3-spec rate set too — see is_valid_mp3_rate.
+    if (chans == 0 || !is_valid_mp3_rate(rate)) {
         ESP_LOGW(TAG, "ignoring i2s reconfig with rate=%u chans=%u", (unsigned)rate, chans);
         return;
     }
     if (rate == s_current_rate && chans == s_current_chans) return;
-    ESP_LOGI(TAG, "I2S reconfig: %u Hz %u ch", (unsigned)rate, chans);
+    ESP_LOGI(TAG, "I2S reconfig: %u Hz %u ch -> %u Hz %u ch",
+             (unsigned)s_current_rate, s_current_chans, (unsigned)rate, chans);
     bool was_enabled = s_i2s_enabled;
     i2s_set_enabled(false);
     i2s_std_clk_config_t ck = I2S_STD_CLK_DEFAULT_CONFIG(rate);
@@ -313,12 +345,23 @@ static bool seek_to_position_ms(uint32_t target_ms) {
     s_samples_played   = (uint32_t)(((uint64_t)target_ms *
                                      (uint64_t)fi.samprate) / 1000ULL);
     s_last_tick_pos_ms = target_ms;
-    s_current_rate     = (uint32_t)fi.samprate;
-    s_current_chans    = (uint8_t)fi.nChans;
+    // Push the probed rate to the I2S hardware. Just updating
+    // s_current_rate without calling i2s_reconfigure_for is a trap —
+    // the decode loop will then see the file's first frame's rate ==
+    // s_current_rate and skip the reconfig as a no-op, leaving the
+    // hardware clocked at whatever rate i2s_init picked (44.1 kHz).
+    // A 48 kHz source would then play back ~8 % slow with a half-
+    // semitone-flat pitch shift. This was the "resume from sleep
+    // sounds slowed down" symptom. i2s_reconfigure_for handles the
+    // case where rate matches current rate (no-op) and the case
+    // where I2S is currently disabled (just reconfigs the clock,
+    // doesn't enable).
+    i2s_reconfigure_for((uint32_t)fi.samprate, (uint8_t)fi.nChans);
     return true;
 }
 
 static void handle_play(const char *path, uint32_t start_ms) {
+    bool was_playing = s_i2s_enabled;
     close_file();
     s_file = fopen(path, "rb");
     if (!s_file) {
@@ -328,6 +371,22 @@ static void handle_play(const char *path, uint32_t start_ms) {
     }
     strncpy(s_current_path, path, sizeof(s_current_path) - 1);
     s_current_path[sizeof(s_current_path) - 1] = '\0';
+
+    // Mid-playback track skip: state is still PLAYING throughout
+    // (user pressed NEXT / PREV without a stop in between), so the
+    // set_state(PLAYING) at the end of this function is a no-op and
+    // doesn't trigger the I2S flush/reload cycle. Force one here so
+    // the DMA pool — which currently holds the last ~93 ms of the
+    // previous track — gets silenced before the new track's first
+    // frame arrives. Without this you hear the previous track's tail
+    // loop once or twice while Helix is finding sync on the new
+    // file. Auto-advance and stop→play don't need this because they
+    // route through set_state(IDLE) → set_state(PLAYING) which
+    // already cycles I2S.
+    if (was_playing) {
+        i2s_set_enabled(false);
+        i2s_set_enabled(true);
+    }
 
     if (start_ms > 0) {
         if (!seek_to_position_ms(start_ms)) {
@@ -415,11 +474,15 @@ static bool decode_one_frame(void) {
     // corrupted by a mid-stream resync (we landed on what looked like
     // a sync word but wasn't a real frame — common right after the
     // CBR seek that handle_play does for resume_mode=POSITION). The
-    // reported sample rate / channels can be 0, which would divide by
-    // zero inside i2s_channel_reconfig_std_clock. Treat as a soft
-    // resync — drop a byte and try again instead of trusting garbage
-    // frame info.
-    if (fi.samprate <= 0 || fi.nChans <= 0 || fi.outputSamps <= 0) {
+    // reported sample rate / channels may be 0 (divide-by-zero in
+    // i2s_reconfig) OR non-zero but not an MP3-legal value, which
+    // would lock the I2S clock to the wrong rate and play every
+    // subsequent real frame at the wrong speed (lower pitch, slower
+    // tempo — observed after wake from sleep). Either way, treat as
+    // a soft resync.
+    if (!is_valid_mp3_rate((uint32_t)fi.samprate) ||
+        fi.nChans <= 0 || fi.nChans > 2 ||
+        fi.outputSamps <= 0) {
         ESP_LOGW(TAG, "MP3 frame info invalid (rate=%d ch=%d samps=%d), resyncing",
                  fi.samprate, fi.nChans, fi.outputSamps);
         if (s_bytes_in > 0) {
