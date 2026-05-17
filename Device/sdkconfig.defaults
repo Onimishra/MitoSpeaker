@@ -20,3 +20,54 @@ CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096
 # bring-up. 16 gives httpd room for 13 TCP sockets plus our UDP DNS
 # hijack plus a safety margin.
 CONFIG_LWIP_MAX_SOCKETS=16
+
+# Throughput tuning for AP mode. Defaults are sized for IoT sensor
+# workloads (1-3 Mbps); we serve a 478 KB SPA bundle as one HTTP
+# response plus image-rich JSON, so windows + buffer counts dominate
+# perceived "first load" speed.
+#
+# - TCP_SND_BUF_DEFAULT / TCP_WND_DEFAULT: 5760 → 8192. Tried 65535
+#   first (lwIP pbuf-pool exhaustion under captive-probe storm —
+#   tcp_write ERR_MEM → /manage hung 30 s then NS_ERROR_NET_-
+#   PARTIAL_TRANSFER), then 16384 (uploads ran but baseline heap
+#   during multi-track uploads dipped to ~5 KB, SD driver DMA alloc
+#   failed mid-write with err=0x101, mid-stream failure poisoned
+#   TCP state and subsequent uploads slowed to ~30 KB/s). 8192 keeps
+#   ~1.5× the IDF default per-PCB cap (13 Mbps theoretical at 5 ms
+#   RTT — still well above our peak need) while leaving 20 KB+ of
+#   upload-time heap headroom for the SD driver.
+# - TCP_RECVMBOX_SIZE: 6 → 12 (per-socket receive queue depth; under-
+#   sized queue stalls when packets arrive faster than the app can
+#   read them). Cheap; kept.
+# - TCPIP_RECVMBOX_SIZE: 32 → 64 (TCP/IP task's global queue; same
+#   pressure point one layer up). Cheap; kept.
+# - UDP_RECVMBOX_SIZE: 6 → 12 (DNS hijack server saw `sendto errno=12`
+#   ENOMEM during the captive-probe storm). Cheap; kept.
+# - ESP_WIFI_DYNAMIC_TX_BUFFER_NUM: bump from 32 → 64 rolled back to
+#   default 32. On a 1-station AP serving captive + SPA + uploads,
+#   the extra TX buffers never showed any benefit and ate ~50 KB of
+#   working set worst-case. The TX queue isn't our bottleneck — the
+#   SD-write DMA pool is.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=8192
+CONFIG_LWIP_TCP_WND_DEFAULT=8192
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=12
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=12
+
+# TIME_WAIT teardown timeouts. RFC-1122 default is 60 s MSL → 2 min
+# TIME_WAIT per closed PCB. Fine for general-purpose internet TCP,
+# disastrous in our captive-portal AP: Firefox + Apple probes close
+# a connection every 1-3 s, each closed PCB then sits in TIME_WAIT
+# for 120 s, MEMP_NUM_TCP_PCB (16) fills, and `accept()` starts
+# refusing new connections with errno 128 — Firefox reports
+# `NS_ERROR_CONNECTION_REFUSED`. Heap also bleeds slowly as each
+# stuck PCB holds ~160 B plus any attached pbufs. Observed during
+# album upload: heap drifted from 27 KB free → 4.8 KB over ~6
+# tracks, then plateau'd permanently with `accept (128)` spam.
+#
+# 5 s MSL → 10 s TIME_WAIT. 12× faster recycle. Aggressive but
+# correct for short-lived captive traffic from untrusted clients.
+# (No risk of stale segments confusing a re-use: we're a 1-station
+# AP, the only clients are devices that just connected to us.)
+CONFIG_LWIP_TCP_MSL=5000
+CONFIG_LWIP_TCP_FIN_WAIT_TIMEOUT=5000

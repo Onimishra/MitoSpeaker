@@ -55,7 +55,12 @@
 
 #include "cJSON.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -128,6 +133,31 @@ static uint16_t parse_uint16_after_prefix(const char *uri, const char *prefix) {
     long v = strtol(tail, &endp, 10);
     if (endp == tail || v <= 0 || v > 65535) return 0;
     return (uint16_t)v;
+}
+
+// Read a request header value into `out`, URL-decode in place, and
+// report whether the header was present. The header must be URL-
+// encoded by the client (encodeURIComponent on the SPA side) because
+// raw UTF-8 / spaces / commas are illegal in HTTP header values per
+// RFC 7230. `out` is always NUL-terminated; on absence it's an empty
+// string. Returns true if the header existed and was readable.
+//
+// Used by the atomic POST /api/tracks path to carry track metadata
+// (title/artist/album/etc) in the same request as the file body,
+// avoiding a follow-up PATCH that could fail independently under
+// heap pressure during big-album uploads.
+static size_t url_decode_inplace(char *s);   // fwd ref
+static bool read_header_decoded(httpd_req_t *req, const char *name,
+                                char *out, size_t out_sz) {
+    out[0] = '\0';
+    size_t n = httpd_req_get_hdr_value_len(req, name);
+    if (n == 0 || n >= out_sz) return false;
+    if (httpd_req_get_hdr_value_str(req, name, out, out_sz) != ESP_OK) {
+        out[0] = '\0';
+        return false;
+    }
+    url_decode_inplace(out);
+    return true;
 }
 
 // Percent-decode in place (%XX → byte). Leaves unrecognized %
@@ -293,18 +323,56 @@ static void track_to_json(cJSON *obj, const track_info_t *t) {
     add_num_or_null(obj, "channels",     t->channels);
 }
 
+// Stream the response as chunks instead of building the full cJSON
+// tree and stringifying it as one allocation. The tree-and-stringify
+// approach was failing intermittently under Wi-Fi heap pressure with
+// "serialize failed" on the last cJSON_PrintUnformatted, which the
+// SPA had no way to recover from (it locked into the error screen).
+// Streaming caps peak memory at one track's worth of JSON (~200 B)
+// regardless of library size, so a fragmented heap can't take the
+// whole endpoint down.
 static esp_err_t handle_get_tracks(httpd_req_t *req) {
-    cJSON *root = cJSON_CreateArray();
-    if (!root) return send_json_error(req, "500 Internal Server Error", "oom");
+    httpd_resp_set_status(req, "200 OK");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    if (httpd_resp_send_chunk(req, "[", 1) != ESP_OK) return ESP_FAIL;
+
+    bool first = true;
     for (uint16_t i = 0; ; i++) {
         track_info_t t;
         if (content_get_track_at(i, &t) != ESP_OK) break;
         cJSON *obj = cJSON_CreateObject();
-        if (!obj) break;
+        if (!obj) {
+            // OOM mid-array: best-effort terminate so the client gets
+            // a partial-but-valid JSON list (separator already sent
+            // before the previous item was emitted). The SPA's retry
+            // will catch a subsequent successful pass.
+            ESP_LOGW(TAG, "tracks: cJSON_CreateObject failed at index %u; truncating", i);
+            break;
+        }
         track_to_json(obj, &t);
-        cJSON_AddItemToArray(root, obj);
+        char *out = cJSON_PrintUnformatted(obj);
+        cJSON_Delete(obj);
+        if (!out) {
+            ESP_LOGW(TAG, "tracks: stringify failed at index %u; truncating", i);
+            break;
+        }
+        if (!first) {
+            if (httpd_resp_send_chunk(req, ",", 1) != ESP_OK) {
+                free(out);
+                return ESP_FAIL;
+            }
+        }
+        first = false;
+        esp_err_t err = httpd_resp_send_chunk(req, out, HTTPD_RESP_USE_STRLEN);
+        free(out);
+        if (err != ESP_OK) return err;
     }
-    return send_json_tree(req, root);
+
+    if (httpd_resp_send_chunk(req, "]", 1) != ESP_OK) return ESP_FAIL;
+    // Empty chunk terminates the chunked transfer.
+    return httpd_resp_send_chunk(req, NULL, 0);
 }
 
 // --------------------------- GET /api/playlists ---------------------------
@@ -456,7 +524,11 @@ static esp_err_t handle_post_playlists(httpd_req_t *req) {
             }
             cfg.auto_advance = cJSON_IsTrue(aa_j);
         }
-        content_set_playlist_config(new_id, cfg);
+        esp_err_t cerr = content_set_playlist_config(new_id, cfg);
+        if (cerr != ESP_OK) {
+            cJSON_Delete(body);
+            return send_json_error(req, "500 Internal Server Error", esp_err_to_name(cerr));
+        }
     }
     cJSON_Delete(body);
 
@@ -589,7 +661,11 @@ static esp_err_t handle_patch_playlist(httpd_req_t *req) {
             }
             cfg.auto_advance = cJSON_IsTrue(aa_j);
         }
-        content_set_playlist_config(pid, cfg);
+        esp_err_t cerr = content_set_playlist_config(pid, cfg);
+        if (cerr != ESP_OK) {
+            cJSON_Delete(body);
+            return send_json_error(req, "500 Internal Server Error", esp_err_to_name(cerr));
+        }
         touched = true;
     }
 
@@ -665,7 +741,14 @@ static esp_err_t handle_delete_card(httpd_req_t *req) {
     uint8_t uid_len = parse_colon_hex_uid(uid_str, uid, sizeof(uid));
     if (uid_len == 0) return send_json_error(req, "400 Bad Request", "malformed uid");
 
-    content_unbind_card(uid, uid_len);  // idempotent — always succeeds
+    // Idempotent in the "missing UID is OK" sense, but the cards.json
+    // write can still fail (heap pressure during web mode). Surface
+    // that as 500 so the SPA shows an error rather than the user
+    // thinking the unbind landed when it didn't.
+    esp_err_t err = content_unbind_card(uid, uid_len);
+    if (err != ESP_OK) {
+        return send_json_error(req, "500 Internal Server Error", esp_err_to_name(err));
+    }
     httpd_resp_set_status(req, "204 No Content");
     httpd_resp_send(req, NULL, 0);
     return ESP_OK;
@@ -684,30 +767,94 @@ static esp_err_t stream_body_to_file(httpd_req_t *req, const char *final_path) {
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", final_path);
     if (n <= 0 || n >= (int)sizeof(tmp_path)) return ESP_ERR_INVALID_SIZE;
 
+    // Heap pre-flight. SD writes need DMA-capable INTERNAL memory; if
+    // it's already low we're going to fail mid-stream with a confusing
+    // "fwrite failed" log when the real cause is heap pressure (the SD
+    // driver returns ESP_ERR_NO_MEM → fwrite returns short + sets
+    // errno=EIO, not ENOSPC).
+    ESP_LOGI(TAG, "upload start: heap free=%u (internal=%u, dma=%u)",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+
+    // Long-lived 4 KB upload buffer, allocated once on first upload
+    // and reused for every subsequent one. Why not malloc per upload:
+    // the SD driver allocates DMA-capable sector buffers, lwIP
+    // allocates pbufs, Wi-Fi allocates TX buffers, all at different
+    // sizes interleaved with our 4 KB. After ~15 tracks of churn the
+    // heap is fragmented enough that no 4 KB contiguous block remains
+    // and malloc(4096) starts failing — even though total free is
+    // 17 KB. That cascades: a mid-stream fwrite failure leaves TCP
+    // state poisoned, subsequent uploads slow to a crawl (observed
+    // 280 KB/s → 21 KB/s drift), then begin failing outright.
+    // Allocating once removes our contribution to that fragmentation
+    // entirely. Mutex prevents two concurrent uploads from racing on
+    // the shared buffer (the SPA already serializes, but defense in
+    // depth — a misbehaving client mustn't be able to corrupt files).
+    static char *s_upload_buf = NULL;
+    static SemaphoreHandle_t s_upload_mutex = NULL;
+    if (!s_upload_mutex) {
+        // Lazy init. Web mode is single-threaded entry from chord,
+        // and httpd handlers run one-at-a-time on the httpd task, so
+        // there's no race on the first-init itself.
+        s_upload_mutex = xSemaphoreCreateMutex();
+        if (!s_upload_mutex) {
+            ESP_LOGE(TAG, "upload mutex create failed");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    if (xSemaphoreTake(s_upload_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ESP_LOGW(TAG, "upload buffer busy — another upload in flight");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_upload_buf) {
+        s_upload_buf = heap_caps_malloc(UPLOAD_CHUNK_BYTES,
+                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!s_upload_buf) {
+            xSemaphoreGive(s_upload_mutex);
+            ESP_LOGE(TAG, "first-time alloc of upload buffer failed");
+            return ESP_ERR_NO_MEM;
+        }
+        ESP_LOGI(TAG, "upload buffer allocated (%d bytes, internal, sticky)",
+                 UPLOAD_CHUNK_BYTES);
+    }
+    char *buf = s_upload_buf;
+
     FILE *f = fopen(tmp_path, "wb");
     if (!f) {
         ESP_LOGE(TAG, "fopen(%s, wb) errno=%d", tmp_path, errno);
+        xSemaphoreGive(s_upload_mutex);
         return ESP_FAIL;
     }
 
-    char buf[UPLOAD_CHUNK_BYTES];
     int remaining = req->content_len;
     size_t total_written = 0;
     while (remaining > 0) {
-        int to_read = remaining > (int)sizeof(buf) ? (int)sizeof(buf) : remaining;
+        int to_read = remaining > UPLOAD_CHUNK_BYTES ? UPLOAD_CHUNK_BYTES : remaining;
         int got = httpd_req_recv(req, buf, to_read);
         if (got < 0) {
             if (got == HTTPD_SOCK_ERR_TIMEOUT) continue;   // transient, retry per docs
             ESP_LOGE(TAG, "httpd_req_recv error=%d after %u bytes", got, (unsigned)total_written);
             fclose(f);
             unlink(tmp_path);
+            xSemaphoreGive(s_upload_mutex);
             return ESP_FAIL;
         }
         if (got == 0) break;   // peer closed
         if (fwrite(buf, 1, got, f) != (size_t)got) {
-            ESP_LOGE(TAG, "fwrite failed (SD full?) errno=%d", errno);
+            // errno=EIO from the SD driver usually means
+            // ESP_ERR_NO_MEM bubbled up from sdmmc_write_sectors —
+            // heap was too low to allocate a DMA-capable transfer
+            // buffer. ENOSPC is the real SD-full case. Log heap so
+            // we can confirm which it was.
+            ESP_LOGE(TAG, "fwrite failed errno=%d after %u bytes; heap free=%u (internal=%u, dma=%u)",
+                     errno, (unsigned)total_written,
+                     (unsigned)esp_get_free_heap_size(),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
             fclose(f);
             unlink(tmp_path);
+            xSemaphoreGive(s_upload_mutex);
             return (errno == ENOSPC) ? ESP_ERR_NO_MEM : ESP_FAIL;
         }
         total_written += got;
@@ -720,6 +867,7 @@ static esp_err_t stream_body_to_file(httpd_req_t *req, const char *final_path) {
     if (fclose(f) != 0) {
         ESP_LOGE(TAG, "fclose errno=%d", errno);
         unlink(tmp_path);
+        xSemaphoreGive(s_upload_mutex);
         return ESP_FAIL;
     }
 
@@ -729,17 +877,25 @@ static esp_err_t stream_body_to_file(httpd_req_t *req, const char *final_path) {
     if (rename(tmp_path, final_path) != 0) {
         ESP_LOGE(TAG, "rename(%s -> %s) errno=%d", tmp_path, final_path, errno);
         unlink(tmp_path);
+        xSemaphoreGive(s_upload_mutex);
         return ESP_FAIL;
     }
     ESP_LOGI(TAG, "uploaded %u bytes to %s", (unsigned)total_written, final_path);
+    xSemaphoreGive(s_upload_mutex);
     return ESP_OK;
 }
 
 // POST /api/tracks — upload raw .mp3 bytes. Filename comes from the
-// `X-Filename` header (server sanitizes + resolves collisions). On
-// success returns 201 with the assigned id and the current (empty)
-// metadata; the client typically follows up with PATCH /api/tracks/:id
-// to set title/artist/album etc.
+// `X-Filename` header (server sanitizes + resolves collisions). The
+// client can optionally include metadata in URL-encoded `X-Title`,
+// `X-Artist`, `X-Album`, `X-Track-Number`, `X-Year` headers — applied
+// in the same handler as the file commit, so a successful 201 means
+// the track is fully indexed with metadata in one atomic step. (The
+// older flow of POST upload + PATCH metadata still works, but each
+// extra request was an opportunity for transient heap pressure to
+// strand a track with empty tags after a big-album upload.) On
+// success returns 201 with the assigned id and the resulting
+// metadata.
 static esp_err_t handle_post_track(httpd_req_t *req) {
     if (req->content_len <= 0) {
         return send_json_error(req, "400 Bad Request", "Content-Length required");
@@ -776,11 +932,81 @@ static esp_err_t handle_post_track(httpd_req_t *req) {
         if (err == ESP_ERR_NO_MEM) return send_json_error(req, "507 Insufficient Storage", "SD full");
         return send_json_error(req, "500 Internal Server Error", "upload failed");
     }
-    content_commit_new_track(new_id);
+    // Commit persists tracks.json. If that write fails, the file is on
+    // SD and the in-memory entry is committed (pending=false), but
+    // tracks.json doesn't reflect it. We leave the in-memory entry as
+    // is rather than aborting — the indexer will rediscover the file
+    // on next boot, and any later successful save (metadata edit, or
+    // a retry of this exact request once heap recovers) will persist
+    // it. Surface the error so the SPA doesn't silently lose the track.
+    esp_err_t commit_err = content_commit_new_track(new_id);
+    if (commit_err != ESP_OK) {
+        ESP_LOGE(TAG, "commit new track id=%u: %s — file on SD, index not persisted",
+                 new_id, esp_err_to_name(commit_err));
+        return send_json_error(req, "500 Internal Server Error", esp_err_to_name(commit_err));
+    }
 
-    // Return the new track's (empty) metadata snapshot so the UI can
-    // immediately prompt the user for title/artist/album without a
-    // second fetch.
+    // Atomic metadata: read URL-decoded X-* headers if the client sent
+    // any. Buffers sized at 3x the stored length so a fully escaped
+    // UTF-8 value (each non-ASCII byte → "%XX") still fits before
+    // decoding. Post-decode we validate length the same way PATCH
+    // does — overflow gets clamped to the field cap silently rather
+    // than rejecting the whole upload, since the file is already
+    // committed to SD and reverting it is messier than truncating a
+    // title.
+    char title_buf [CONTENT_MAX_TITLE_LEN  * 3];
+    char artist_buf[CONTENT_MAX_ARTIST_LEN * 3];
+    char album_buf [CONTENT_MAX_ALBUM_LEN  * 3];
+    char tn_buf[16];
+    char yr_buf[16];
+    bool have_title  = read_header_decoded(req, "X-Title",        title_buf,  sizeof(title_buf));
+    bool have_artist = read_header_decoded(req, "X-Artist",       artist_buf, sizeof(artist_buf));
+    bool have_album  = read_header_decoded(req, "X-Album",        album_buf,  sizeof(album_buf));
+    bool have_tn     = read_header_decoded(req, "X-Track-Number", tn_buf,     sizeof(tn_buf));
+    bool have_yr     = read_header_decoded(req, "X-Year",         yr_buf,     sizeof(yr_buf));
+
+    // Silently truncate any oversize string to the storage cap. Bytes
+    // sit on a UTF-8 boundary only by luck — but content.c's setter
+    // strncpy's into the fixed buffer anyway, so the worst case is a
+    // mojibake last char, never a buffer overrun.
+    if (have_title  && strlen(title_buf)  >= CONTENT_MAX_TITLE_LEN)  title_buf [CONTENT_MAX_TITLE_LEN  - 1] = '\0';
+    if (have_artist && strlen(artist_buf) >= CONTENT_MAX_ARTIST_LEN) artist_buf[CONTENT_MAX_ARTIST_LEN - 1] = '\0';
+    if (have_album  && strlen(album_buf)  >= CONTENT_MAX_ALBUM_LEN)  album_buf [CONTENT_MAX_ALBUM_LEN  - 1] = '\0';
+
+    if (have_title || have_artist || have_album || have_tn || have_yr) {
+        uint16_t track_number = 0;
+        bool     keep_tn = !have_tn;
+        if (have_tn) {
+            int v = atoi(tn_buf);
+            if (v > 0 && v < 65535) track_number = (uint16_t)v;
+        }
+        uint16_t year = 0;
+        bool     keep_yr = !have_yr;
+        if (have_yr) {
+            int v = atoi(yr_buf);
+            if (v > 0 && v < 65535) year = (uint16_t)v;
+        }
+        esp_err_t merr = content_set_track_metadata(
+            new_id,
+            have_title  ? title_buf  : NULL,
+            have_artist ? artist_buf : NULL,
+            have_album  ? album_buf  : NULL,
+            track_number, keep_tn,
+            year,         keep_yr);
+        if (merr != ESP_OK) {
+            // Soft-fail: file is committed, just log. Response below
+            // still reflects whatever did stick (which may be partial
+            // or empty). SPA falls back to PATCH for the missing
+            // fields if it sees empty values in the response.
+            ESP_LOGW(TAG, "metadata apply failed for id=%u: %s",
+                     new_id, esp_err_to_name(merr));
+        }
+    }
+
+    // Return the new track's metadata snapshot. With atomic metadata
+    // this should match what the client sent in the X-* headers. If
+    // metadata wasn't included or the apply soft-failed above, the
+    // null/empty fields tell the SPA to retry via PATCH.
     track_info_t info;
     if (content_get_track_by_id(new_id, &info) != ESP_OK) {
         return send_json_error(req, "500 Internal Server Error", "lookup after commit");
@@ -950,6 +1176,184 @@ static esp_err_t handle_patch_settings(httpd_req_t *req) {
     return ESP_OK;
 }
 
+// --------------------------- GET/POST /api/audit ---------------------------
+
+// Surfaces persistence inconsistencies the boot-time sweep recorded
+// (see content.c content_run_audit). Three categories:
+//   - unknown[]    : track rows with no title/artist/album. file_exists
+//                    tells the user whether the audio is still on SD
+//                    (recoverable) or fully orphaned (safe to drop).
+//   - dangling[]   : playlist refs to track_ids that aren't in the
+//                    index. Always safe to prune.
+//   - orphan_sd[]  : .mp3 files on SD with no track row. Pre-existing
+//                    files that the indexer can adopt via reindex.
+// `truncated` means we hit one of the per-category caps — the SPA
+// should advise the user to repair, then re-fetch.
+//
+// Streams the response via httpd_resp_send_chunk rather than
+// building one cJSON tree + cJSON_PrintUnformatted. Why: a worst-
+// case audit (32 unknown + 64 dangling + 16 orphans) has ~110
+// nested cJSON nodes; the recursive printer walks them deeply and
+// blew through httpd's 8 KB task stack the first time this endpoint
+// ran on a card with 32 unknown tracks. Same fix as GET /api/tracks
+// uses — caps peak stack + heap at one entry's worth of formatting.
+
+// Helper: write a JSON-escaped string in quotes via chunked send.
+// Mirrors content.c's fputs_json_escaped but emits to httpd chunks.
+// Returns ESP_OK on success; non-OK if any chunk send failed.
+static esp_err_t send_chunk_json_escaped(httpd_req_t *req, const char *s) {
+    if (httpd_resp_send_chunk(req, "\"", 1) != ESP_OK) return ESP_FAIL;
+    const unsigned char *seg_start = (const unsigned char *)s;
+    const unsigned char *p = seg_start;
+    char esc[8];
+    for (; *p; p++) {
+        unsigned char c = *p;
+        const char *replacement = NULL;
+        int rep_len = 0;
+        switch (c) {
+            case '"':  replacement = "\\\""; rep_len = 2; break;
+            case '\\': replacement = "\\\\"; rep_len = 2; break;
+            case '\b': replacement = "\\b";  rep_len = 2; break;
+            case '\f': replacement = "\\f";  rep_len = 2; break;
+            case '\n': replacement = "\\n";  rep_len = 2; break;
+            case '\r': replacement = "\\r";  rep_len = 2; break;
+            case '\t': replacement = "\\t";  rep_len = 2; break;
+            default:
+                if (c < 0x20) {
+                    rep_len = snprintf(esc, sizeof(esc), "\\u%04x", c);
+                    replacement = esc;
+                }
+                break;
+        }
+        if (!replacement) continue;
+        // Flush any verbatim run before the escaped byte, then the escape.
+        if (p > seg_start) {
+            if (httpd_resp_send_chunk(req, (const char *)seg_start,
+                                      (ssize_t)(p - seg_start)) != ESP_OK) return ESP_FAIL;
+        }
+        if (httpd_resp_send_chunk(req, replacement, rep_len) != ESP_OK) return ESP_FAIL;
+        seg_start = p + 1;
+    }
+    if (p > seg_start) {
+        if (httpd_resp_send_chunk(req, (const char *)seg_start,
+                                  (ssize_t)(p - seg_start)) != ESP_OK) return ESP_FAIL;
+    }
+    if (httpd_resp_send_chunk(req, "\"", 1) != ESP_OK) return ESP_FAIL;
+    return ESP_OK;
+}
+
+// Helper: format an int via sprintf and send as one chunk.
+static esp_err_t send_chunk_uint(httpd_req_t *req, unsigned v) {
+    char buf[16];
+    int n = snprintf(buf, sizeof(buf), "%u", v);
+    return httpd_resp_send_chunk(req, buf, n);
+}
+
+static esp_err_t handle_get_audit(httpd_req_t *req) {
+    // Use per-element accessors rather than copying the full
+    // content_audit_t onto our stack — the struct is ~6.5 KB
+    // (32 unknown × 132 + 64 dangling × 4 + 16 × 128 path slots),
+    // and the httpd task stack is 8 KB. The first version of this
+    // handler stack-allocated it and reliably crashed on the SPA's
+    // initial /api/audit fetch. Each accessor takes the content
+    // mutex briefly — fine because the audit is only mutated by
+    // boot-time run_audit + the repair endpoint (which serialises
+    // on the same httpd task as this handler).
+    content_audit_summary_t s;
+    content_get_audit_summary(&s);
+    if (!s.valid) {
+        content_run_audit();
+        content_get_audit_summary(&s);
+        if (!s.valid) {
+            return send_json_error(req, "500 Internal Server Error", "audit unavailable");
+        }
+    }
+
+    httpd_resp_set_status(req, "200 OK");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    #define CHK(call) do { if ((call) != ESP_OK) return ESP_FAIL; } while (0)
+
+    // Preamble + scalars.
+    CHK(httpd_resp_send_chunk(req, "{\"run_at_unix\":", 15));
+    CHK(send_chunk_uint(req, (unsigned)s.run_at_unix));
+    CHK(httpd_resp_send_chunk(req, ",\"truncated\":", 13));
+    CHK(httpd_resp_send_chunk(req, s.truncated ? "true" : "false",
+                              s.truncated ? 4 : 5));
+
+    // unknown_tracks[]
+    CHK(httpd_resp_send_chunk(req, ",\"unknown_tracks\":[", 19));
+    for (uint16_t i = 0; i < s.unknown_count; i++) {
+        audit_unknown_track_t u;
+        if (content_get_audit_unknown_at(i, &u) != ESP_OK) break;
+        if (i > 0) CHK(httpd_resp_send_chunk(req, ",", 1));
+        CHK(httpd_resp_send_chunk(req, "{\"id\":", 6));
+        CHK(send_chunk_uint(req, (unsigned)u.id));
+        CHK(httpd_resp_send_chunk(req, ",\"path\":", 8));
+        CHK(send_chunk_json_escaped(req, u.path));
+        CHK(httpd_resp_send_chunk(req,
+            u.file_exists ? ",\"file_exists\":true}"
+                          : ",\"file_exists\":false}",
+            u.file_exists ? 20 : 21));
+    }
+    CHK(httpd_resp_send_chunk(req, "]", 1));
+
+    // dangling_refs[]
+    CHK(httpd_resp_send_chunk(req, ",\"dangling_refs\":[", 18));
+    for (uint16_t i = 0; i < s.dangling_count; i++) {
+        audit_dangling_ref_t d;
+        if (content_get_audit_dangling_at(i, &d) != ESP_OK) break;
+        if (i > 0) CHK(httpd_resp_send_chunk(req, ",", 1));
+        CHK(httpd_resp_send_chunk(req, "{\"playlist_id\":", 15));
+        CHK(send_chunk_uint(req, (unsigned)d.playlist_id));
+        CHK(httpd_resp_send_chunk(req, ",\"track_id\":", 12));
+        CHK(send_chunk_uint(req, (unsigned)d.track_id));
+        CHK(httpd_resp_send_chunk(req, "}", 1));
+    }
+    CHK(httpd_resp_send_chunk(req, "]", 1));
+
+    // orphan_sd_files[]
+    CHK(httpd_resp_send_chunk(req, ",\"orphan_sd_files\":[", 20));
+    for (uint16_t i = 0; i < s.orphan_sd_count; i++) {
+        char path[CONTENT_MAX_PATH_LEN];
+        if (content_get_audit_orphan_at(i, path, sizeof(path)) != ESP_OK) break;
+        if (i > 0) CHK(httpd_resp_send_chunk(req, ",", 1));
+        CHK(send_chunk_json_escaped(req, path));
+    }
+    CHK(httpd_resp_send_chunk(req, "]}", 2));
+    CHK(httpd_resp_send_chunk(req, NULL, 0));   // terminate
+    #undef CHK
+    return ESP_OK;
+}
+
+// POST /api/audit/repair — applies the safe subset of the audit's
+// findings: prune dangling playlist refs and drop unknown-metadata
+// tracks whose audio file is also gone. Returns counts of what
+// changed, plus the refreshed audit so the SPA can re-render in
+// one round-trip.
+static esp_err_t handle_post_audit_repair(httpd_req_t *req) {
+    uint16_t pruned = 0, dropped = 0;
+    esp_err_t err = content_repair_orphans(&pruned, &dropped);
+    if (err != ESP_OK) {
+        return send_json_error(req, "500 Internal Server Error", esp_err_to_name(err));
+    }
+
+    // Pull just the counts (no per-entry arrays) — content_repair
+    // re-ran the audit internally, so the summary is fresh.
+    content_audit_summary_t s;
+    content_get_audit_summary(&s);
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return send_json_error(req, "500 Internal Server Error", "oom");
+    cJSON_AddNumberToObject(root, "pruned_refs",    (double)pruned);
+    cJSON_AddNumberToObject(root, "dropped_tracks", (double)dropped);
+    cJSON_AddNumberToObject(root, "remaining_unknown",  (double)s.unknown_count);
+    cJSON_AddNumberToObject(root, "remaining_dangling", (double)s.dangling_count);
+    cJSON_AddNumberToObject(root, "remaining_orphan_sd", (double)s.orphan_sd_count);
+    return send_json_tree(req, root);
+}
+
 // --------------------------- POST /api/exit ---------------------------
 
 static esp_err_t handle_post_exit(httpd_req_t *req) {
@@ -1003,6 +1407,12 @@ static const httpd_uri_t URI_GET_SETTINGS = {
 static const httpd_uri_t URI_PATCH_SETTINGS = {
     .uri = "/api/settings", .method = HTTP_PATCH, .handler = handle_patch_settings, .user_ctx = NULL };
 
+// Audit
+static const httpd_uri_t URI_GET_AUDIT = {
+    .uri = "/api/audit",        .method = HTTP_GET,  .handler = handle_get_audit,         .user_ctx = NULL };
+static const httpd_uri_t URI_POST_AUDIT_REPAIR = {
+    .uri = "/api/audit/repair", .method = HTTP_POST, .handler = handle_post_audit_repair, .user_ctx = NULL };
+
 // Actions
 static const httpd_uri_t URI_POST_EXIT = {
     .uri = "/api/exit", .method = HTTP_POST, .handler = handle_post_exit, .user_ctx = NULL };
@@ -1035,6 +1445,13 @@ esp_err_t api_register(httpd_handle_t server) {
 
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_GET_SETTINGS));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_PATCH_SETTINGS));
+
+    // /api/audit (exact) must come before /api/audit/repair (also exact)
+    // — order within the same method doesn't actually matter here since
+    // both URIs are exact-match, but listing the GET first matches the
+    // pattern used above.
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_GET_AUDIT));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_POST_AUDIT_REPAIR));
 
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &URI_POST_EXIT));
     return ESP_OK;

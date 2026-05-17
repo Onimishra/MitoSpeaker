@@ -21,7 +21,13 @@ export function AppSidebar({
   currentCard,      // { uid, playlist_id } from /api/current-card (or mock)
   onExit,           // called when the user confirms "leave management mode"
   open, onClose,
+  navigate,         // hash-route navigator from App.jsx
+  activePlaylistId, // currently-open playlist id, or null — drives highlight
 }) {
+  function openPlaylist(id) {
+    navigate?.(`library/playlist/${id}`);
+    onClose?.();    // close mobile drawer if it's open
+  }
   return (
     <aside className={'sidebar' + (open ? ' is-open' : '')} style={{
       width: 248,
@@ -129,33 +135,45 @@ export function AppSidebar({
             No playlists yet. Add music to start.
           </div>
         )}
-        {playlists.map(p => (
-          <div key={p.id} style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 10,
-            padding: '6px 12px',
-            borderRadius: 4,
-            fontSize: 14,
-            color: 'var(--fg-muted)',
-            cursor: 'pointer',
-          }}>
-            <span style={{
-              width: 10, height: 10,
-              background: playlistColor(p),
-              border: '1px solid var(--ink-0)',
-              borderRadius: 2,
-              flexShrink: 0,
-            }}/>
-            <span style={{
-              flex: 1,
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-            }}>{p.name}</span>
-            {p.cards && p.cards.length > 0 && <Icon name="credit-card" size={12}/>}
-          </div>
-        ))}
+        {playlists.map(p => {
+          const active = activePlaylistId === p.id;
+          return (
+            <button key={p.id}
+              onClick={() => openPlaylist(p.id)}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10,
+                width: '100%',
+                padding: '6px 12px',
+                border: 'none',
+                background: active ? 'var(--paper-1)' : 'transparent',
+                borderRadius: 4,
+                fontFamily: 'var(--font-body)',
+                fontSize: 14,
+                fontWeight: active ? 600 : 500,
+                color: active ? 'var(--fg)' : 'var(--fg-muted)',
+                cursor: 'pointer',
+                textAlign: 'left',
+                marginBottom: 2,
+              }}>
+              <span style={{
+                width: 10, height: 10,
+                background: playlistColor(p),
+                border: '1px solid var(--ink-0)',
+                borderRadius: 2,
+                flexShrink: 0,
+              }}/>
+              <span style={{
+                flex: 1,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}>{p.name}</span>
+              {p.cards && p.cards.length > 0 && <Icon name="credit-card" size={12}/>}
+            </button>
+          );
+        })}
       </div>
 
       <CardSlotStatus

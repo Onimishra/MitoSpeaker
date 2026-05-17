@@ -143,19 +143,27 @@ export async function listTracks() {
   return tracks.map(t => ({ ...t }));
 }
 
-export async function uploadTrack(filename, blob) {
+export async function uploadTrack(filename, blob, metadata = null) {
   await delay();
   // Mock: a "track" is just a name; we don't keep the bytes.
   const byteSize = (blob instanceof Blob) ? blob.size
                  : (blob?.byteLength ?? 0);
+  // Atomic metadata path (matches the real server): if the caller
+  // provided `metadata`, apply it as part of the upload so the SPA
+  // can skip the follow-up PATCH that used to fail independently
+  // under heap pressure during large-album batches.
+  const m = metadata || {};
   const newTrack = {
     id: _nextTrackId++,
-    title: null, artist: null, album: null,
-    track_number: null, year: null,
+    title:        m.title        || null,
+    artist:       m.artist       || null,
+    album:        m.album        || null,
+    track_number: m.track_number || null,
+    year:         m.year         || null,
     duration_ms: null, sample_rate: null, channels: null,
   };
   tracks = [...tracks, newTrack];
-  // Echo shape matches the real POST response (id + empty metadata + bytes).
+  // Echo shape matches the real POST response (id + metadata + bytes).
   return { ...newTrack, bytes: byteSize };
 }
 

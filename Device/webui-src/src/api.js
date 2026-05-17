@@ -49,12 +49,35 @@ async function request(method, path, { body, headers = {} } = {}) {
 // XHR-based upload so we get per-file progress events. fetch()
 // doesn't natively expose upload progress in most browsers. The
 // server's POST /api/tracks returns 201 + JSON with the new track
-// id and initial (empty) metadata.
-function realUploadWithProgress(filename, blob, onProgress, url = '/api/tracks') {
+// id and metadata.
+//
+// `metadata` is an optional object { title, artist, album, track_number,
+// year }. Provided fields are sent URL-encoded in `X-Title` / `X-Artist`
+// / `X-Album` / `X-Track-Number` / `X-Year` headers so the server can
+// apply them atomically as part of the same request that commits the
+// file. This replaces a separate PATCH-after-upload that used to fail
+// independently under heap pressure during big-album uploads —
+// leaving the track on disk but with empty tags. URL-encoding is
+// mandatory: raw UTF-8 (or even a comma) in an HTTP header value is
+// illegal per RFC 7230 and gets rejected by esp_http_server.
+function realUploadWithProgress(filename, blob, onProgress, metadata = null, url = '/api/tracks') {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url);
     xhr.setRequestHeader('X-Filename', filename);
+    if (metadata) {
+      const setIfPresent = (header, value) => {
+        if (value == null) return;
+        const s = String(value);
+        if (!s.length) return;
+        xhr.setRequestHeader(header, encodeURIComponent(s));
+      };
+      setIfPresent('X-Title',        metadata.title);
+      setIfPresent('X-Artist',       metadata.artist);
+      setIfPresent('X-Album',        metadata.album);
+      setIfPresent('X-Track-Number', metadata.track_number);
+      setIfPresent('X-Year',         metadata.year);
+    }
     xhr.upload.addEventListener('progress', e => {
       if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
     });
@@ -99,6 +122,9 @@ const realApi = {
   getSettings:       ()               => request('GET',    '/api/settings'),
   patchSettings:     (patch)          => request('PATCH',  '/api/settings', { body: patch }),
 
+  getAudit:          ()               => request('GET',    '/api/audit'),
+  repairAudit:       ()               => request('POST',   '/api/audit/repair'),
+
   exit:              ()               => request('POST',   '/api/exit'),
 };
 
@@ -107,15 +133,16 @@ const realApi = {
 // Mock upload simulates gradual progress over ~400 ms so the progress
 // bar animates in dev. The mock's state update happens at the end,
 // matching the real server's "the track appears in the index after
-// the full upload commits".
-function mockUploadWithProgress(filename, blob, onProgress) {
+// the full upload commits". `metadata` mirrors the prod signature so
+// the same UploadView code path runs in both modes.
+function mockUploadWithProgress(filename, blob, onProgress, metadata = null) {
   return new Promise(async (resolve, reject) => {
     const steps = 8;
     for (let i = 1; i <= steps; i++) {
       await new Promise(r => setTimeout(r, 40));
       if (onProgress) onProgress(i / steps);
     }
-    try { resolve(await mock.uploadTrack(filename, blob)); }
+    try { resolve(await mock.uploadTrack(filename, blob, metadata)); }
     catch (e) { reject(e); }
   });
 }
@@ -133,7 +160,7 @@ const mockApi = {
     ? (filename, blob) => request('POST', UPLOAD_URL, { body: blob, headers: { 'X-Filename': filename } })
     : mock.uploadTrack,
   uploadTrackWithProgress: UPLOAD_URL
-    ? (filename, blob, onProgress) => realUploadWithProgress(filename, blob, onProgress, UPLOAD_URL)
+    ? (filename, blob, onProgress, metadata) => realUploadWithProgress(filename, blob, onProgress, metadata, UPLOAD_URL)
     : mockUploadWithProgress,
   patchTrack:        mock.patchTrack,
   deleteTrack:       mock.deleteTrack,
@@ -151,6 +178,20 @@ const mockApi = {
 
   getSettings:       mock.getSettings,
   patchSettings:     mock.patchSettings,
+
+  // Dev mock returns a stub empty audit so the SPA path that
+  // pre-checks consistency on the Library view doesn't render a
+  // banner in development. mock-api.js can grow real fixtures
+  // later if we want to design the empty / non-empty states.
+  getAudit:          () => Promise.resolve({
+    run_at_unix: Math.floor(Date.now() / 1000),
+    truncated: false,
+    unknown_tracks: [], dangling_refs: [], orphan_sd_files: [],
+  }),
+  repairAudit:       () => Promise.resolve({
+    pruned_refs: 0, dropped_tracks: 0,
+    remaining_unknown: 0, remaining_dangling: 0, remaining_orphan_sd: 0,
+  }),
 
   exit:              mock.exit,
 };

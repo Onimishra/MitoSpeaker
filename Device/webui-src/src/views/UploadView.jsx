@@ -73,8 +73,12 @@ export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
     }
 
     // Build drafts immediately and switch to review. Non-MP3 files
-    // get marked transcode='busy' so the row shows a progress bar; the
-    // background transcode loop kicks them through to ready.
+    // start as transcode='queued' — no work is happening yet. The
+    // review phase intentionally stays interactive-only (no CPU work
+    // running in the background) so editing tags feels responsive
+    // and the user picks when to commit to the heavy stuff. Clicking
+    // "Upload to library" is what kicks off transcoding + uploading
+    // together (see commitToUpload).
     const bases = accepted.map((file, i) => ({
       tid:          i + 1,
       file,
@@ -85,7 +89,7 @@ export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
       year:         null,
       status:       'pending',
       progress:     0,
-      transcode:    needsTranscode(file) ? { state: 'busy', frac: 0 } : null,
+      transcode:    needsTranscode(file) ? { state: 'queued', frac: 0 } : null,
     }));
     setDrafts(bases);
     setPhase('review');
@@ -98,10 +102,16 @@ export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
         setDrafts(ds => ds.map(d => d.tid === i + 1 ? { ...d, ...tags } : d));
       });
     });
+  }
 
-    // Transcode non-MP3 files in series in the background. The user
-    // can edit ID3 on already-ready rows while this runs.
-    runBackgroundTranscoding(bases);
+  // Called when the user commits from the review phase. Kicks off the
+  // transcoder against the current drafts snapshot — fire-and-forget,
+  // it mutates state via setDrafts as files transition queued → busy
+  // → ready. The uploading phase mounts immediately afterwards and its
+  // pump finds files as they become ready.
+  function commitToUpload() {
+    runBackgroundTranscoding(drafts);
+    setPhase('uploading');
   }
 
   // Walk the drafts in tid order, transcoding any whose transcode
@@ -110,9 +120,20 @@ export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
   // queue and make per-file progress meaningless. Updates happen via
   // setDrafts so removing a draft mid-encode doesn't crash — we
   // tolerate the matching draft having vanished.
+  //
+  // State transitions per file: queued → busy → null (ready) on
+  // success, or queued → busy → failed on error. The 'busy' bump
+  // happens here, not at draft creation, so the review phase never
+  // shows a spinning bar for work that isn't actually running.
   async function runBackgroundTranscoding(initial) {
     for (const d of initial) {
       if (!d.transcode) continue;
+      // Transition this file to actively-converting. The uploader
+      // pump uses this state to know it has to wait for this one
+      // (queued AND busy both count as "still converting").
+      setDrafts(ds => ds.map(x => x.tid === d.tid && x.transcode
+        ? { ...x, transcode: { state: 'busy', frac: 0 } }
+        : x));
       try {
         const result = await transcodeToMp3(d.file, (p) => {
           setDrafts(ds => ds.map(x => x.tid === d.tid && x.transcode
@@ -168,7 +189,7 @@ export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
         drafts={drafts}
         onMenu={onMenu}
         onBack={() => setPhase('pick')}
-        onCommit={() => setPhase('uploading')}
+        onCommit={commitToUpload}
         onGroupPatch={patchGroup}
         onTrackPatch={patchDraft}
         onRemoveTrack={removeDraft}
@@ -420,12 +441,11 @@ function ReviewPhase({ drafts, onMenu, onBack, onCommit, onGroupPatch, onTrackPa
   const groups = useMemo(() => groupByArtistAlbum(drafts), [drafts]);
   const totalMB = (drafts.reduce((s, d) => s + d.file.size, 0) / 1024 / 1024).toFixed(1);
 
-  // Block Upload while any file is still being transcoded. Failed
-  // transcodes also block — the user has to remove the row before
-  // committing. Counters drive the subtitle copy.
-  const busy   = drafts.filter(d => d.transcode?.state === 'busy').length;
-  const failed = drafts.filter(d => d.transcode?.state === 'failed').length;
-  const blocked = busy > 0 || failed > 0;
+  // Review is pure-editorial: no transcoding runs while the user is
+  // here, so nothing blocks Upload. The `queued` counter just tells
+  // them how many .m4a files will need converting once they commit.
+  const queued = drafts.filter(d => d.transcode?.state === 'queued').length;
+  const blocked = false;
 
   if (drafts.length === 0) {
     return (
@@ -438,10 +458,11 @@ function ReviewPhase({ drafts, onMenu, onBack, onCommit, onGroupPatch, onTrackPa
     );
   }
 
-  // Compose the subtitle: include transcoding status when relevant.
+  // Compose the subtitle: surface the number of files that will need
+  // converting on the next step, so the user knows what they're
+  // signing up for.
   let subtitle = `${drafts.length} song${drafts.length === 1 ? '' : 's'} · ${totalMB} MB · ${groups.length} group${groups.length === 1 ? '' : 's'}`;
-  if (busy   > 0) subtitle += ` · converting ${busy} to MP3…`;
-  if (failed > 0) subtitle += ` · ${failed} failed to convert`;
+  if (queued > 0) subtitle += ` · ${queued} will convert to MP3`;
 
   return (
     <div>
@@ -454,11 +475,10 @@ function ReviewPhase({ drafts, onMenu, onBack, onCommit, onGroupPatch, onTrackPa
           <>
             <Button size="sm" variant="ghost" onClick={onBack}>Back</Button>
             <Button size="sm" variant="primary" onClick={onCommit}
-              {...(blocked ? { style: { opacity: 0.5, pointerEvents: 'none' } } : {})}
               title={
-                busy   > 0 ? 'Wait for the conversion to finish' :
-                failed > 0 ? 'Remove the failed conversions first' :
-                undefined
+                queued > 0
+                  ? 'Conversion and upload run in parallel — you can leave this page open'
+                  : undefined
               }
             >
               Upload to library <Icon name="arrow-right" size={14}/>
@@ -470,7 +490,12 @@ function ReviewPhase({ drafts, onMenu, onBack, onCommit, onGroupPatch, onTrackPa
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {groups.map(g => (
             <GroupCard
-              key={g.key}
+              // Stable key tied to the first track's tid (tids are
+              // assigned at pick time and never change). Using g.key
+              // — derived from artist+album — would remount the card
+              // on every keystroke in the artist/album fields, which
+              // tore focus out of the input you were typing into.
+              key={g.tracks[0].tid}
               group={g}
               onGroupPatch={(patch) => onGroupPatch(g.key, patch)}
               onTrackPatch={onTrackPatch}
@@ -540,13 +565,11 @@ function GroupCard({ group, onGroupPatch, onTrackPatch, onRemoveTrack }) {
 }
 
 function TrackRow({ track: t, isLast, onTrackPatch, onRemoveTrack }) {
-  // Three rendering modes:
-  //   - transcoding busy   → progress bar replaces the title input
-  //   - transcoding failed → red error block; only the remove button works
-  //   - ready              → normal editable row
-  const tc = t.transcode;
-  const busy   = tc?.state === 'busy';
-  const failed = tc?.state === 'failed';
+  // Review phase is pure-editorial — no transcoding runs while we're
+  // here, so the row is always editable. A small "Will convert"
+  // badge appears for .m4a files (transcode.state === 'queued') as
+  // a heads-up; the actual conversion happens in the next phase.
+  const queued = t.transcode?.state === 'queued';
 
   return (
     <div style={{
@@ -554,71 +577,42 @@ function TrackRow({ track: t, isLast, onTrackPatch, onRemoveTrack }) {
       alignItems: 'center', gap: 10,
       padding: '10px 16px',
       borderBottom: isLast ? 'none' : '1px solid var(--border)',
-      background: failed ? 'rgba(176, 60, 60, 0.05)' : undefined,
     }}>
       <input
         value={t.track_number ?? ''}
         onChange={e => onTrackPatch(t.tid, { track_number: parseIntOrNull(e.target.value) })}
         placeholder="#"
-        disabled={busy || failed}
-        style={trackInputStyle({ textAlign: 'center', opacity: (busy || failed) ? 0.5 : 1 })}
+        style={trackInputStyle({ textAlign: 'center' })}
       />
 
-      {busy ? (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-          <span style={{
-            fontSize: 13, fontWeight: 500,
-            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-            color: 'var(--fg-muted)',
-          }}>{t.title || t.file.name}</span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <div style={{
-              flex: 1, height: 4,
-              background: 'var(--paper-1)',
-              border: '1px solid var(--border)',
-              borderRadius: 2, overflow: 'hidden',
-            }}>
-              <div style={{
-                width: `${Math.round((tc.frac || 0) * 100)}%`,
-                height: '100%',
-                background: 'var(--vermilion-0)',
-                transition: 'width 120ms linear',
-              }}/>
-            </div>
-            <span style={{
-              fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--vermilion-1)',
-              minWidth: 80, textAlign: 'right',
-            }}>{Math.round((tc.frac || 0) * 100)}% — converting</span>
-          </div>
-        </div>
-      ) : failed ? (
-        <div style={{ minWidth: 0 }}>
-          <span style={{
-            fontSize: 13, fontWeight: 500, color: 'var(--danger)',
-            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-            display: 'block',
-          }}>{t.file.name}</span>
-          <span style={{
-            fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--danger)',
-          }}>{tc.error || 'Conversion failed — remove this track to continue'}</span>
-        </div>
-      ) : (
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
         <input
           value={t.title ?? ''}
           onChange={e => onTrackPatch(t.tid, { title: e.target.value })}
           placeholder={t.file.name}
           style={trackInputStyle({ fontWeight: 500 })}
         />
-      )}
+        {queued && (
+          <span title="This .m4a will be converted to MP3 on upload." style={{
+            flexShrink: 0,
+            fontFamily: 'var(--font-mono)', fontSize: 10,
+            letterSpacing: '0.08em', textTransform: 'uppercase',
+            color: 'var(--mustard-1)',
+            border: '1px solid var(--mustard-0)',
+            padding: '2px 6px', borderRadius: 2,
+            background: 'rgba(217, 175, 87, 0.10)',
+          }}>Will convert</span>
+        )}
+      </div>
 
       <span style={{
         fontFamily: 'var(--font-mono)', fontSize: 12,
         color: 'var(--fg-muted)', textAlign: 'right',
-      }}>{busy ? '…' : humanSize(t.file.size)}</span>
+      }}>{humanSize(t.file.size)}</span>
 
       <button onClick={() => onRemoveTrack(t.tid)} title="Remove" style={{
         border: 'none', background: 'transparent',
-        color: failed ? 'var(--danger)' : 'var(--fg-subtle)', cursor: 'pointer',
+        color: 'var(--fg-subtle)', cursor: 'pointer',
         display: 'flex', alignItems: 'center', justifyContent: 'center',
         padding: 4,
       }}><Icon name="x" size={14}/></button>
@@ -630,24 +624,123 @@ function TrackRow({ track: t, isLast, onTrackPatch, onRemoveTrack }) {
 
 function UploadingPhase({ drafts, setDrafts, onDone, onMenu }) {
   const [failures, setFailures] = useState(0);
-  const startedRef = useRef(false);
-  // Snapshot the drafts at mount so runUploads captures the exact
-  // set of files + their metadata as the user committed from the
-  // review phase. Using a ref, not state, because we don't want a
-  // re-render when we read it.
-  const toUploadRef = useRef(drafts);
+  const [metadataFails, setMetadataFails] = useState(0);
+  const pumpStartedRef = useRef(false);
+
+  // Live mirror of drafts so the pump loop can read fresh state
+  // without going through React's render cycle. The background
+  // transcoder (in the parent) keeps mutating drafts during this
+  // phase — its setDrafts calls and ours are both functional
+  // updaters, so they compose safely.
+  const draftsRef = useRef(drafts);
+  useEffect(() => { draftsRef.current = drafts; }, [drafts]);
 
   useEffect(() => {
-    if (startedRef.current) return;
-    startedRef.current = true;
-    runUploads(toUploadRef.current);
+    if (pumpStartedRef.current) return;
+    pumpStartedRef.current = true;
+    runUploadPump();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function runUploads(toUpload) {
+  // Fallback: PATCH /api/tracks/:id with retry+backoff. With atomic
+  // upload (metadata in X-* headers on the POST itself) this only
+  // fires when the server's response comes back with one of the
+  // metadata fields still empty — meaning the soft-fail branch in
+  // handle_post_track logged a warning but committed the file. Three
+  // attempts with backoff catches the same transient heap-pressure
+  // case the atomic path was added to eliminate.
+  async function patchTrackWithRetry(id, patch) {
+    const maxAttempts = 3;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        await api.patchTrack(id, patch);
+        return { ok: true };
+      } catch (e) {
+        lastErr = e;
+        if (attempt < maxAttempts) {
+          await new Promise(r => setTimeout(r, 300 * attempt + 200));
+        }
+      }
+    }
+    console.warn('metadata patch failed after retries for', id, lastErr);
+    return { ok: false, err: lastErr };
+  }
+
+  // Did the server keep all the metadata fields we sent? Compares the
+  // POST response's track snapshot against what we tried to send. A
+  // mismatch means the atomic apply soft-failed server-side; the SPA
+  // catches it and retries via PATCH so the user doesn't have to fix
+  // tags manually in the Tracks tab.
+  function metadataSurvived(sent, returned) {
+    if (sent.title  && !returned.title)  return false;
+    if (sent.artist && !returned.artist) return false;
+    if (sent.album  && !returned.album)  return false;
+    if (sent.track_number && !returned.track_number) return false;
+    if (sent.year   && !returned.year)   return false;
+    return true;
+  }
+
+  // The upload pump: walks the live drafts state, uploading any file
+  // that's ready (transcode === null, status === 'pending') in turn.
+  // If nothing's ready but the parent's transcoder is still working on
+  // one, sleep briefly and re-check. This gives us conversion-and-
+  // upload-in-parallel for free: as soon as an .m4a finishes encoding
+  // in the parent, the pump finds it on the next iteration and uploads
+  // it. .mp3 inputs (no transcode needed) flow through immediately.
+  //
+  // Polling cadence: 120 ms is fast enough that the gap between a
+  // transcode finishing and its upload starting is imperceptible, and
+  // slow enough that an idle pump (everything in flight) costs
+  // basically nothing.
+  async function runUploadPump() {
     let fails = 0;
-    for (const draft of toUpload) {
-      const tid = draft.tid;
+    let patchFails = 0;
+
+    while (true) {
+      const ds = draftsRef.current;
+
+      // Pick the next ready, not-yet-started draft. find() preserves
+      // draft order for ties — mp3 inputs went into the array before
+      // the pump started, so they'll surface in their original order.
+      // m4a inputs become ready in original order too (transcoder runs
+      // them in series).
+      const next = ds.find(d => d.status === 'pending' && d.transcode == null);
+
+      if (!next) {
+        // No ready work. If anything's queued for conversion or
+        // currently converting, wait it out. ('queued' covers the
+        // micro-window between commitToUpload kicking off the
+        // transcoder and the transcoder marking the first file as
+        // 'busy'; without it the pump would exit prematurely on a
+        // pure-m4a batch.)
+        const stillConverting = ds.some(
+          d => d.status === 'pending' &&
+               (d.transcode?.state === 'busy' || d.transcode?.state === 'queued')
+        );
+        if (stillConverting) {
+          await new Promise(r => setTimeout(r, 120));
+          continue;
+        }
+        // Anything stuck in "pending" with a failed transcode? Mark
+        // those as upload-failures so the totals + per-row badges
+        // match reality, then we're done.
+        const orphans = ds.filter(
+          d => d.status === 'pending' && d.transcode?.state === 'failed'
+        );
+        if (orphans.length) {
+          fails += orphans.length;
+          setDrafts(prev => prev.map(d =>
+            (d.status === 'pending' && d.transcode?.state === 'failed')
+              ? { ...d, status: 'failed', error: d.transcode.error || 'Conversion failed' }
+              : d
+          ));
+        }
+        break;
+      }
+
+      const tid = next.tid;
+      const draft = next;
 
       // Mark this file as uploading. Pure state update — no side
       // effects in the updater.
@@ -655,32 +748,44 @@ function UploadingPhase({ drafts, setDrafts, onDone, onMenu }) {
         ? { ...d, status: 'uploading', progress: 0 }
         : d));
 
+      // Build the metadata payload once. Title always present (the
+      // pick phase already filled in a filename-stem fallback). The
+      // rest only if the user set them. We send the SAME object as
+      // X-* headers AND, on fallback, as a PATCH body.
+      const md = { title: draft.title || draft.file.name.replace(/\.[^.]+$/, '') };
+      if (draft.artist)       md.artist       = draft.artist;
+      if (draft.album)        md.album        = draft.album;
+      if (draft.track_number) md.track_number = draft.track_number;
+      if (draft.year)         md.year         = draft.year;
+
       try {
         const created = await api.uploadTrackWithProgress(
           draft.file.name,
           draft.file,
           (frac) => setDrafts(ds => ds.map(d => d.tid === tid ? { ...d, progress: frac } : d)),
+          md,
         );
 
-        // Patch metadata. Send title always (fallback to filename
-        // stem was already applied during the pick phase). Send the
-        // rest only if set; `null` keeps fields clearable in the
-        // server's semantics, but we never actively clear — we only
-        // set or leave alone.
-        const patch = { title: draft.title || null };
-        if (draft.artist)            patch.artist       = draft.artist;
-        if (draft.album)             patch.album        = draft.album;
-        if (draft.track_number)      patch.track_number = draft.track_number;
-        if (draft.year)              patch.year         = draft.year;
-        try { await api.patchTrack(created.id, patch); }
-        catch (e) {
-          // Bytes uploaded, metadata patch failed — log, keep going.
-          // User can edit metadata afterward from the Tracks tab.
-          console.warn('metadata patch failed for', created.id, e);
+        // Atomic path: the server already applied the X-* metadata
+        // before returning. If anything didn't survive (soft-fail),
+        // fall back to a PATCH with retry. In the common happy path
+        // this is dead code — but the safety net keeps tracks from
+        // landing untitled when the server is under heap pressure.
+        let patchOk = true;
+        if (!metadataSurvived(md, created)) {
+          const result = await patchTrackWithRetry(created.id, md);
+          patchOk = result.ok;
+          if (!patchOk) patchFails++;
         }
 
         setDrafts(ds => ds.map(d => d.tid === tid
-          ? { ...d, status: 'done', id: created.id, progress: 1 }
+          ? {
+              ...d,
+              status: 'done',
+              id: created.id,
+              progress: 1,
+              patch_failed: !patchOk,
+            }
           : d));
       } catch (e) {
         console.error('upload failed', draft.file.name, e);
@@ -691,15 +796,50 @@ function UploadingPhase({ drafts, setDrafts, onDone, onMenu }) {
         fails++;
       }
     }
+
     setFailures(fails);
+    setMetadataFails(patchFails);
     // Small delay so the user sees the final row flip to "done" before
     // we advance to the complete screen.
     setTimeout(onDone, 400);
   }
 
-  const done  = drafts.filter(d => d.status === 'done').length;
-  const total = drafts.length;
+  const done    = drafts.filter(d => d.status === 'done').length;
+  const total   = drafts.length;
   const running = drafts.some(d => d.status === 'uploading');
+  // "Converting" in the subtitle means either currently encoding or
+  // waiting in the encoder queue — from the user's perspective both
+  // are "things still happening before this can upload".
+  const converting = drafts.filter(d =>
+    d.status === 'pending' &&
+    (d.transcode?.state === 'busy' || d.transcode?.state === 'queued')
+  ).length;
+
+  // Global ETA. We only start measuring once every file is converted
+  // and final-sized — before that, the m4a → mp3 stage hasn't told us
+  // what the upload payload actually is. Anchor on the first render
+  // where conversions are settled, then rate = (bytes uploaded since
+  // anchor) / (time since anchor). Stable enough on a 1-up serial
+  // pump that we don't need exponential smoothing.
+  const etaAnchorRef = useRef(null);
+  const etaText = computeEta(drafts, converting, etaAnchorRef);
+
+  // Subtitle priority: failures > metadata issues > "still converting"
+  // > ETA > generic hold-on. ETA only shows once conversion is done
+  // because that's when we know the actual upload payload sizes (m4a
+  // → mp3 changes byte counts).
+  let subtitle;
+  if (failures) {
+    subtitle = `${failures} file${failures === 1 ? '' : 's'} failed`;
+  } else if (metadataFails) {
+    subtitle = `${metadataFails} track${metadataFails === 1 ? '' : 's'} uploaded but metadata didn't save — see below`;
+  } else if (converting) {
+    subtitle = `${converting} still converting in the background — uploads queue as they finish.`;
+  } else if (etaText) {
+    subtitle = `About ${etaText} left.`;
+  } else {
+    subtitle = 'Hold on, this takes a moment.';
+  }
 
   return (
     <div>
@@ -707,12 +847,25 @@ function UploadingPhase({ drafts, setDrafts, onDone, onMenu }) {
         onMenu={onMenu}
         eyebrow={running ? 'Upload · in progress' : 'Upload · finishing'}
         title={`Uploading ${done}/${total}`}
-        subtitle={failures ? `${failures} file${failures === 1 ? '' : 's'} failed` : 'Hold on, this takes a moment.'}
+        subtitle={subtitle}
       />
       <div style={{ padding: '24px 20px 80px', maxWidth: 720 }}>
         <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
           {drafts.map((d, i) => {
             const pct = Math.round((d.progress || 0) * 100);
+            // Pending rows have three sub-states once conversion runs
+            // in parallel with upload:
+            //   - queued: waiting for the encoder to reach it
+            //   - busy:   actively being converted (mustard bar)
+            //   - failed: encoder rejected (red text)
+            // Plus the regular "ready, waiting for upload turn" (no
+            // transcode field). The encoder runs files in tid order,
+            // so a high-numbered .m4a will sit in 'queued' for a
+            // while if the batch is big.
+            const waitingConvert = d.status === 'pending' && d.transcode?.state === 'queued';
+            const converting = d.status === 'pending' && d.transcode?.state === 'busy';
+            const convertFailed = d.status === 'pending' && d.transcode?.state === 'failed';
+            const convertPct = Math.round((d.transcode?.frac || 0) * 100);
             return (
               <div key={d.tid} style={{
                 padding: '12px 16px',
@@ -721,9 +874,9 @@ function UploadingPhase({ drafts, setDrafts, onDone, onMenu }) {
                 alignItems: 'center', gap: 12,
               }}>
                 <Icon
-                  name={d.status === 'done' ? 'check' : d.status === 'failed' ? 'alert-circle' : 'music'}
+                  name={d.status === 'done' ? 'check' : d.status === 'failed' || convertFailed ? 'alert-circle' : 'music'}
                   size={16}
-                  style={d.status === 'failed' ? { color: 'var(--danger)' } : undefined}
+                  style={(d.status === 'failed' || convertFailed) ? { color: 'var(--danger)' } : undefined}
                 />
                 <div style={{ minWidth: 0 }}>
                   <div style={{
@@ -734,6 +887,8 @@ function UploadingPhase({ drafts, setDrafts, onDone, onMenu }) {
                   <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--fg-subtle)', marginTop: 2 }}>
                     {d.artist || 'Unknown'} · {humanSize(d.file.size)}
                     {d.error && <span style={{ color: 'var(--danger)', marginLeft: 8 }}>· {d.error}</span>}
+                    {d.patch_failed && <span style={{ color: 'var(--mustard-1)', marginLeft: 8 }}>· metadata didn't save</span>}
+                    {convertFailed && <span style={{ color: 'var(--danger)', marginLeft: 8 }}>· conversion failed</span>}
                   </div>
                   {d.status === 'uploading' && (
                     <div style={{
@@ -743,10 +898,22 @@ function UploadingPhase({ drafts, setDrafts, onDone, onMenu }) {
                       <div style={{ width: pct + '%', height: '100%', background: 'var(--vermilion-0)', transition: 'width 120ms linear' }}/>
                     </div>
                   )}
+                  {converting && (
+                    <div style={{
+                      marginTop: 6, height: 4, background: 'var(--paper-1)',
+                      border: '1px solid var(--border)', borderRadius: 2, overflow: 'hidden',
+                    }}>
+                      <div style={{ width: convertPct + '%', height: '100%', background: 'var(--mustard-0)', transition: 'width 120ms linear' }}/>
+                    </div>
+                  )}
                 </div>
-                {d.status === 'done'      && <Badge variant="success" dot>Done</Badge>}
+                {d.status === 'done'      && !d.patch_failed && <Badge variant="success" dot>Done</Badge>}
+                {d.status === 'done'      &&  d.patch_failed && <Badge variant="warn"    dot>No tags</Badge>}
                 {d.status === 'uploading' && <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--vermilion-1)' }}>{pct}%</span>}
-                {d.status === 'pending'   && <Badge>Queued</Badge>}
+                {converting               && <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--mustard-1)' }}>{convertPct}% conv</span>}
+                {waitingConvert           && <Badge>Will convert</Badge>}
+                {convertFailed            && <Badge variant="warn" dot>Convert failed</Badge>}
+                {d.status === 'pending' && !d.transcode && <Badge>Queued</Badge>}
                 {d.status === 'failed'    && <Badge variant="warn" dot>Failed</Badge>}
               </div>
             );
@@ -762,6 +929,10 @@ function UploadingPhase({ drafts, setDrafts, onDone, onMenu }) {
 function CompletePhase({ drafts, existingPlaylists, refresh, navigate, onMenu, onStartOver }) {
   const uploaded   = drafts.filter(d => d.status === 'done');
   const newIds     = uploaded.map(d => d.id);
+  // Tracks whose file uploaded but whose metadata PATCH failed all
+  // retries. They're playable but show as "Untitled / Unknown" until
+  // fixed in the Tracks tab.
+  const patchFailed = drafts.filter(d => d.status === 'done' && d.patch_failed);
   const [mode, setMode]     = useState('choose');    // choose | new | existing
   const [name, setName]     = useState(() => suggestName(uploaded));
   const [pickedPid, setPickedPid] = useState(null);
@@ -812,6 +983,27 @@ function CompletePhase({ drafts, existingPlaylists, refresh, navigate, onMenu, o
       />
       <div style={{ padding: '28px 20px 80px', display: 'flex', justifyContent: 'center' }}>
         <div style={{ width: '100%', maxWidth: 560 }}>
+          {patchFailed.length > 0 && (
+            <div style={{
+              marginBottom: 18,
+              padding: '14px 16px',
+              background: 'rgba(217, 175, 87, 0.12)',
+              border: '1.5px solid var(--mustard-0)',
+              borderRadius: 4,
+              fontSize: 14, lineHeight: 1.55, color: 'var(--fg)',
+            }}>
+              <strong>Heads up:</strong> {patchFailed.length} track{patchFailed.length === 1 ? "'s" : "s'"} title /
+              artist / album didn't save (the server was busy). The files
+              uploaded fine — just the names need a second try. Open
+              the <strong>Tracks tab</strong> in the Library and tap the
+              pencil icon on each row to set them.
+              <div style={{ marginTop: 10 }}>
+                <Button size="sm" variant="ghost" onClick={() => navigate('library')}>
+                  Open Library <Icon name="arrow-right" size={14}/>
+                </Button>
+              </div>
+            </div>
+          )}
           {mode === 'choose' && (
             <div style={{
               background: 'var(--paper-00)', border: '1.5px solid var(--ink-0)',
@@ -1061,4 +1253,83 @@ function humanSize(bytes) {
   const mb = bytes / 1024 / 1024;
   if (mb < 10)   return `${mb.toFixed(1)} MB`;
   return `${Math.round(mb)} MB`;
+}
+
+// Estimate remaining upload time as a human string ("2m 30s", "45s",
+// etc.) or null when no estimate is available yet. Uses an exponentially
+// weighted moving average over half-second sample windows — stable on
+// the 1-up serial pump, but adapts within ~3 s if Wi-Fi throughput
+// changes mid-batch (kid wandering with the device, etc.).
+//
+// State carried across renders (in `ref.current`):
+//   { lastTs, lastBytes, rate }
+//   - lastTs / lastBytes: edge of the most recent sample window
+//   - rate: EWMA bytes/sec, null until the first meaningful sample
+//
+// EWMA constants:
+//   - SAMPLE_MIN_MS  = 500   minimum window between samples (rate-limits
+//                            update noise from 30+ progress events/sec)
+//   - SAMPLE_MIN_B   = 16K   minimum bytes per window — skip the window
+//                            if too small, so we don't pollute the EWMA
+//                            with tiny "just-a-PATCH" intervals
+//   - ALPHA          = 0.02  new-sample weight. Effective window is
+//                            ~1/ALPHA samples = ~50 × 500 ms = ~25 s
+//                            of look-back. Earlier 0.20 (~3 s) felt
+//                            jittery during real uploads where each
+//                            file is ~5-15 s and Wi-Fi throughput
+//                            varies meaningfully between chunks; 25 s
+//                            averages across multiple files so the
+//                            quoted ETA is stable enough to act on.
+const ETA_SAMPLE_MIN_MS = 500;
+const ETA_SAMPLE_MIN_B  = 16 * 1024;
+const ETA_ALPHA         = 0.02;
+
+function computeEta(drafts, converting, ref) {
+  if (converting > 0) return null;   // wait for sizes to settle
+
+  let totalBytes = 0;
+  let doneBytes  = 0;
+  for (const d of drafts) {
+    if (d.transcode?.state === 'failed' || d.status === 'failed') continue;
+    totalBytes += d.file.size;
+    if      (d.status === 'done')      doneBytes += d.file.size;
+    else if (d.status === 'uploading') doneBytes += d.file.size * (d.progress || 0);
+  }
+  if (totalBytes === 0 || doneBytes >= totalBytes) return null;
+
+  const now = Date.now();
+  if (!ref.current) {
+    // First post-conversion call — anchor here; need at least one sample
+    // window to elapse before we can quote a rate.
+    ref.current = { lastTs: now, lastBytes: doneBytes, rate: null };
+    return null;
+  }
+
+  // Take a new sample if enough time + bytes have passed since the last
+  // one. If not, fall through and reuse the existing EWMA rate.
+  const dtMs   = now - ref.current.lastTs;
+  const dBytes = doneBytes - ref.current.lastBytes;
+  if (dtMs >= ETA_SAMPLE_MIN_MS && dBytes >= ETA_SAMPLE_MIN_B) {
+    const sample = dBytes / (dtMs / 1000);
+    ref.current.rate = ref.current.rate == null
+      ? sample
+      : ETA_ALPHA * sample + (1 - ETA_ALPHA) * ref.current.rate;
+    ref.current.lastTs    = now;
+    ref.current.lastBytes = doneBytes;
+  }
+
+  const rate = ref.current.rate;
+  if (rate == null || rate <= 0) return null;
+  const seconds = Math.ceil((totalBytes - doneBytes) / rate);
+  return formatEta(seconds);
+}
+
+function formatEta(sec) {
+  if (sec < 5)   return 'a few seconds';
+  if (sec < 60)  return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  if (m < 60) return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
 }

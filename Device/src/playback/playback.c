@@ -280,6 +280,29 @@ uint8_t playback_get_max_volume_percent(void) {
 
 // --------------------------- play helpers ---------------------------
 
+// Ask audio/ to pre-open the track at `index` so the current track's
+// EOF can swap into it gaplessly. No-op when there is no such track
+// (end of playlist), when auto_advance is off, or when the lookup
+// fails. Cheap: a fopen + ~10-byte ID3v2 header read on the audio
+// task. Called whenever we know what the "next" track will be — at
+// PLAY time and on every TRACK_ADVANCED.
+static void schedule_prefetch(uint16_t next_index) {
+    if (!s_config.auto_advance) return;
+    if (next_index >= s_track_count) return;
+
+    uint16_t track_id = 0;
+    if (content_get_playlist_track_id(s_playlist_id, next_index, &track_id) != ESP_OK) return;
+    track_info_t info;
+    if (content_get_track_by_id(track_id, &info) != ESP_OK) return;
+
+    msg_t m = { .kind = MSG_AUDIO_PREFETCH_NEXT };
+    strncpy(m.payload.audio_play.path, info.path,
+            sizeof(m.payload.audio_play.path) - 1);
+    m.payload.audio_play.path[sizeof(m.payload.audio_play.path) - 1] = '\0';
+    m.payload.audio_play.start_ms = 0;   // prefetch always starts from the top
+    bus_publish(&m);
+}
+
 // Kick off audio playback for a specific track within the current playlist,
 // optionally starting mid-track. start_ms=0 means "from the beginning".
 // The audio actor will approximate-seek if start_ms > 0 (CBR assumption;
@@ -329,6 +352,12 @@ static bool play_track(uint16_t index, uint32_t start_ms) {
     // Tell leds/ to briefly show which track this is. Flashes the
     // track-identity pattern on the ring (track-palette color, N LEDs lit).
     publish_led_track(index);
+
+    // Pre-arm the next track for gapless auto-advance. Cheap when not
+    // needed (early-returns in schedule_prefetch); doesn't add a real
+    // gap-of-its-own at play time because the audio task processes
+    // PREFETCH asynchronously.
+    schedule_prefetch(index + 1);
 
     set_state(PB_PLAYING);
     return true;
@@ -626,6 +655,12 @@ static void on_track_ended(void) {
     content_set_playback_state(s_playlist_id, s_track_index, 0);
 
     if (s_config.auto_advance) {
+        // Reaches here only if the gapless prefetch path didn't fire
+        // (e.g. prefetch failed to open, or the audio actor finished
+        // before a prefetch was queued). Fall back to the normal
+        // PLAY round-trip — there'll be a small flush gap but
+        // playback continues correctly.
+        ESP_LOGW(TAG, "track ended without gapless swap; falling back to PLAY");
         play_track(s_track_index + 1, 0);
     } else {
         // Advance cursor but wait for user. Save state pointing at the
@@ -637,6 +672,30 @@ static void on_track_ended(void) {
                  s_track_index + 1, s_track_count);
         set_state(PB_TRACK_BOUNDARY);
     }
+}
+
+// Gapless variant of on_track_ended — audio swapped its file slot
+// internally without going through the silence-flush stop path.
+// All we have to do is update our index to match and arm the next
+// prefetch. No play_track call (audio is already decoding the new
+// file).
+static void on_track_advanced(void) {
+    if (s_state != PB_PLAYING) return;
+    if (s_track_index + 1 >= s_track_count) {
+        // Shouldn't happen — audio wouldn't have had anything to
+        // consume — but guard anyway.
+        ESP_LOGW(TAG, "TRACK_ADVANCED past last track? index=%u count=%u",
+                 s_track_index, s_track_count);
+        return;
+    }
+    s_track_index += 1;
+    s_position_ms  = 0;
+    content_set_playback_state(s_playlist_id, s_track_index, 0);
+    ESP_LOGI(TAG, "gapless advance: now playing %u/%u", s_track_index + 1, s_track_count);
+    // Refresh the LED track marker so colors/count match the new track.
+    publish_led_track(s_track_index);
+    // Queue up the track AFTER this one for the next gapless swap.
+    schedule_prefetch(s_track_index + 1);
 }
 
 // --------------------------- task body ---------------------------
@@ -673,6 +732,7 @@ static void playback_task(void *arg) {
             case MSG_RFID_CARD_INSERTED:   on_card_inserted(&msg); break;
             case MSG_RFID_CARD_REMOVED:    on_card_removed();      break;
             case MSG_AUDIO_TRACK_ENDED:    on_track_ended();       break;
+            case MSG_AUDIO_TRACK_ADVANCED: on_track_advanced();    break;
             case MSG_AUDIO_POSITION_TICK:  on_position_tick(&msg); break;
             case MSG_BTN_NEXT_PRESSED:     on_next_pressed();      break;
             case MSG_BTN_PREV_PRESSED:     on_prev_pressed();      break;
@@ -726,6 +786,7 @@ esp_err_t playback_start(void) {
     bus_subscribe(MSG_RFID_CARD_INSERTED,  s_queue);
     bus_subscribe(MSG_RFID_CARD_REMOVED,   s_queue);
     bus_subscribe(MSG_AUDIO_TRACK_ENDED,   s_queue);
+    bus_subscribe(MSG_AUDIO_TRACK_ADVANCED, s_queue);
     bus_subscribe(MSG_AUDIO_POSITION_TICK, s_queue);
     bus_subscribe(MSG_BTN_NEXT_PRESSED,    s_queue);
     bus_subscribe(MSG_BTN_PREV_PRESSED,    s_queue);

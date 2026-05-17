@@ -81,6 +81,16 @@ static char      s_current_path[CONTENT_MAX_PATH_LEN];
 static uint32_t  s_current_rate  = 44100;
 static uint8_t   s_current_chans = 2;
 
+// Gapless playback "next" slot. Pre-opened (and ID3v2-skipped) while
+// the current track is still decoding so that on EOF we can swap it
+// in as the new current without flushing I2S. Cleared on manual
+// NEXT/PREV, stop, pause, etc.  s_next_audio_start is the byte
+// offset of the first audio frame past the ID3v2 tag, so the swap
+// can `fseek` there immediately rather than parsing the header again.
+static FILE     *s_next_file;
+static char      s_next_path[CONTENT_MAX_PATH_LEN];
+static uint32_t  s_next_audio_start;
+
 // Decoder I/O buffers. Static (BSS) to avoid large stack frames; the
 // whole audio path is single-task so no aliasing concern.
 static uint8_t   s_inbuf[AUDIO_INBUF_BYTES];
@@ -272,20 +282,120 @@ static void close_file(void) {
     s_last_tick_pos_ms = 0;
 }
 
-// Parse an ID3v2 header at the current file position (file assumed to be
-// positioned at byte 0). Returns the byte offset where audio data starts:
-// 0 if no ID3v2 present, otherwise 10 + declared tag size (+10 more if the
-// "footer present" flag is set, which is rare). On any read error, returns
-// 0 so the caller treats the file as tag-less and probes from byte 0.
+// Forward declaration — defined below alongside seek_to_position_ms.
+static uint32_t id3v2_audio_start_for(FILE *f);
+
+// Discard whatever's in the prefetched-next slot. Called on stop, on
+// manual NEXT/PREV (since the user may have jumped to a track other
+// than the prefetched one), and any path that invalidates the
+// gapless-continuation assumption.
+static void close_next_file(void) {
+    if (s_next_file) {
+        fclose(s_next_file);
+        s_next_file = NULL;
+    }
+    s_next_path[0]     = '\0';
+    s_next_audio_start = 0;
+}
+
+// Pre-open a track into the "next" slot so EOF of the current track
+// can swap into it without going through the silence-flush path.
+// Skip any ID3v2 header up front and stash the audio-start offset so
+// the swap can fseek directly without re-parsing.
+//
+// Cheap on the audio task: a fopen + ~10-byte read for the header +
+// optional fseek over the tag. ID3v2 parsing alone doesn't allocate
+// the tag body, so even multi-MB embedded album art doesn't matter.
+// Called via MSG_AUDIO_PREFETCH_NEXT; safe to call mid-playback.
+static void prefetch_next(const char *path) {
+    if (!path || path[0] == '\0') return;
+    // If the same path is already prefetched, no-op.
+    if (s_next_file && strcmp(s_next_path, path) == 0) return;
+
+    // Replace any stale prefetch.
+    close_next_file();
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        ESP_LOGW(TAG, "prefetch open %s failed: errno=%d", path, errno);
+        return;
+    }
+    uint32_t audio_start = id3v2_audio_start_for(f);
+    if (audio_start > 0) {
+        if (fseek(f, (long)audio_start, SEEK_SET) != 0) {
+            ESP_LOGW(TAG, "prefetch fseek %s @%u failed", path, (unsigned)audio_start);
+            fclose(f);
+            return;
+        }
+    } else {
+        // No ID3v2 (or unreadable header); position at byte 0 for
+        // immediate frame-sync search.
+        if (fseek(f, 0, SEEK_SET) != 0) {
+            fclose(f);
+            return;
+        }
+    }
+    s_next_file        = f;
+    s_next_audio_start = audio_start;
+    strncpy(s_next_path, path, sizeof(s_next_path) - 1);
+    s_next_path[sizeof(s_next_path) - 1] = '\0';
+    ESP_LOGI(TAG, "prefetched next: %s (audio_start=%u)", path, (unsigned)audio_start);
+}
+
+// Swap the prefetched "next" slot into the current slot. Returns true
+// on success (audio_task continues without stopping). On false the
+// caller falls back to handle_stop (no swap available, or fopen of
+// next failed earlier and we never got here with a populated slot).
+//
+// We do NOT touch I2S here — the DMA pool keeps consuming whatever
+// PCM is queued, and the next decode_one_mp3_frame call will start
+// pushing the new track's audio right behind it. Sample-rate
+// mismatch is handled by the normal i2s_reconfigure_for path on the
+// first new frame (with a small I2S cycle for the rate change);
+// rate-matched tracks get truly gapless playback.
+static bool consume_next(void) {
+    if (!s_next_file) return false;
+
+    // Close the just-finished current file.
+    if (s_file) {
+        fclose(s_file);
+        s_file = NULL;
+    }
+
+    // Promote next → current.
+    s_file = s_next_file;
+    strncpy(s_current_path, s_next_path, sizeof(s_current_path) - 1);
+    s_current_path[sizeof(s_current_path) - 1] = '\0';
+
+    // Reset per-track decode state.
+    s_bytes_in         = 0;
+    s_samples_played   = 0;
+    s_last_tick_pos_ms = 0;
+
+    // Clear the slot so the next prefetch can land here.
+    s_next_file        = NULL;
+    s_next_path[0]     = '\0';
+    s_next_audio_start = 0;
+
+    ESP_LOGI(TAG, "gapless swap → %s", s_current_path);
+    return true;
+}
+
+// Parse an ID3v2 header at the start of `f`. Returns the byte offset
+// where audio data starts: 0 if no ID3v2 present, otherwise 10 +
+// declared tag size (+10 more if the "footer present" flag is set,
+// which is rare). On any read error, returns 0 so the caller treats
+// the file as tag-less and probes from byte 0. The file must be
+// positioned at byte 0 before calling.
 //
 // Commercial MP3 files routinely carry ID3v2 tags of tens of KB (embedded
 // album art); skipping past the tag is required to find the real first
 // MP3 frame header. ID3v2 size is encoded as a 4-byte syncsafe integer:
 // each byte contributes 7 bits so the raw bytes never contain 0xFF 0xFx
 // and collide with MP3 sync words.
-static uint32_t id3v2_audio_start(void) {
+static uint32_t id3v2_audio_start_for(FILE *f) {
     uint8_t h[10];
-    if (fread(h, 1, sizeof(h), s_file) != sizeof(h)) return 0;
+    if (fread(h, 1, sizeof(h), f) != sizeof(h)) return 0;
     if (h[0] != 'I' || h[1] != 'D' || h[2] != '3')   return 0;
     uint32_t tag_size = ((uint32_t)(h[6] & 0x7F) << 21) |
                         ((uint32_t)(h[7] & 0x7F) << 14) |
@@ -311,7 +421,7 @@ static bool seek_to_position_ms(uint32_t target_ms) {
 
     // Rewind and inspect ID3v2 header.
     if (fseek(s_file, 0, SEEK_SET) != 0) return false;
-    uint32_t audio_start = id3v2_audio_start();
+    uint32_t audio_start = id3v2_audio_start_for(s_file);
 
     // Probe from the first audio byte.
     if (fseek(s_file, (long)audio_start, SEEK_SET) != 0) return false;
@@ -362,7 +472,26 @@ static bool seek_to_position_ms(uint32_t target_ms) {
 
 static void handle_play(const char *path, uint32_t start_ms) {
     bool was_playing = s_i2s_enabled;
+
+    // Fast path: user pressed NEXT and the requested track is
+    // exactly what we already prefetched (gapless auto-advance was
+    // also imminent). Swap directly from the prefetch slot — no
+    // I2S cycle, no file reopen, no flush. Only valid for
+    // start_ms == 0 (the prefetched file is already positioned at
+    // the first audio frame past ID3v2; mid-track seek would need
+    // a separate code path).
+    if (start_ms == 0 && was_playing && s_next_file &&
+        strcmp(s_next_path, path) == 0) {
+        if (consume_next()) {
+            ESP_LOGI(TAG, "play (consumed prefetch) %s", path);
+            // Stay in PLAYING; decode loop picks up the new file.
+            return;
+        }
+    }
+
     close_file();
+    // Prefetch was for a different track than the user wants — drop it.
+    close_next_file();
     s_file = fopen(path, "rb");
     if (!s_file) {
         ESP_LOGE(TAG, "fopen %s failed: errno=%d", path, errno);
@@ -406,12 +535,22 @@ static void handle_play(const char *path, uint32_t start_ms) {
 
 static void handle_stop(void) {
     close_file();
+    close_next_file();   // any prefetch is also stale on a real stop
     set_state(AUDIO_IDLE);
 }
 
 static void emit_track_ended(void) {
     ESP_LOGI(TAG, "track ended: %s", s_current_path);
     msg_t m = { .kind = MSG_AUDIO_TRACK_ENDED };
+    bus_publish(&m);
+}
+
+// Fired after a gapless swap. Informational — playback uses it to
+// advance its s_track_index and to publish the next PREFETCH. Audio
+// keeps decoding; this isn't a stop event.
+static void emit_track_advanced(void) {
+    ESP_LOGI(TAG, "gapless advance → %s", s_current_path);
+    msg_t m = { .kind = MSG_AUDIO_TRACK_ADVANCED };
     bus_publish(&m);
 }
 
@@ -550,6 +689,9 @@ static void handle_msg(const msg_t *m) {
         case MSG_AUDIO_STOP:
             handle_stop();
             break;
+        case MSG_AUDIO_PREFETCH_NEXT:
+            prefetch_next(m->payload.audio_play.path);
+            break;
         case MSG_AUDIO_SET_VOLUME:
             set_volume_percent((int)m->payload.volume.level);
             break;
@@ -577,8 +719,18 @@ static void audio_task(void *arg) {
 
         if (s_state == AUDIO_PLAYING) {
             if (!decode_one_frame()) {
-                emit_track_ended();
-                handle_stop();
+                // Track hit EOF. If there's a prefetched next track
+                // ready, swap into it without going through the
+                // silence-flush stop path — that's the gapless case.
+                // Otherwise emit TRACK_ENDED and stop normally.
+                if (consume_next()) {
+                    emit_track_advanced();
+                    // Stay in AUDIO_PLAYING; next decode iteration
+                    // pulls fresh frames from the swapped-in file.
+                } else {
+                    emit_track_ended();
+                    handle_stop();
+                }
             }
         }
     }

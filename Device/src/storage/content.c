@@ -19,9 +19,12 @@
 #include "storage.h"
 
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -131,15 +134,52 @@ static void *grow(void *buf, size_t elem_size, size_t count, size_t *capacity) {
     if (count < *capacity) return buf;
     size_t new_cap = (*capacity == 0) ? 4 : (*capacity * 2);
     void *nbuf = realloc(buf, elem_size * new_cap);
-    if (!nbuf) return NULL;
+    if (!nbuf) {
+        // realloc(NULL on failure) keeps the old buffer intact, but
+        // we used to lose this silently and the caller returned
+        // ESP_ERR_NO_MEM with no log — surfaced as a mysterious
+        // upload rejection in the SPA (one of the 13-track album
+        // uploads silently dropped track 9). Log the size so we
+        // can correlate with heap-frag events.
+        ESP_LOGE(TAG, "grow: realloc(%zu * %zu = %zu bytes) failed; "
+                      "free heap=%u, largest block=%u",
+                 elem_size, new_cap, elem_size * new_cap,
+                 (unsigned)esp_get_free_heap_size(),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        return NULL;
+    }
     *capacity = new_cap;
     return nbuf;
 }
 
-static void request_save(content_collection_t c) {
+// Async save request — used only for non-user-facing persistence
+// (currently just playback state from the playback task). API-driven
+// mutations use save_now() instead so save failures propagate back to
+// the HTTP handler rather than being silently dropped on the bus.
+static void request_save_async(content_collection_t c) {
     msg_t m = { .kind = MSG_STATE_SAVE_REQUEST };
     m.payload.save.collection_id = (uint16_t)c;
     bus_publish(&m);
+}
+
+// Synchronous save with a brief retry on transient ESP_ERR_NO_MEM.
+// The web-management mode has heavy concurrent traffic (captive
+// probes, SPA fetch, image uploads) that can momentarily exhaust
+// heap during the cJSON build inside save_*_locked. A short wait +
+// retry recovers cleanly far more often than not, and avoids
+// surfacing transient pressure as a hard "save failed" to the user.
+// The mutex is NOT held across the sleep — we acquire/release inside
+// content_save_collection on each attempt.
+static esp_err_t save_now(content_collection_t c) {
+    esp_err_t err = ESP_OK;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        err = content_save_collection(c);
+        if (err != ESP_ERR_NO_MEM) return err;
+        ESP_LOGW(TAG, "save collection %d: NO_MEM on attempt %d/3, backing off",
+                 (int)c, attempt + 1);
+        vTaskDelay(pdMS_TO_TICKS(60 * (attempt + 1)));
+    }
+    return err;
 }
 
 // ---- JSON readers ----
@@ -397,122 +437,246 @@ static void load_states(void) {
 }
 
 // ---- JSON writers (called from storage task; caller holds no mutex) ----
+//
+// These stream JSON directly to a FILE* on SD rather than building a
+// cJSON tree + cJSON_PrintUnformatted'ing it into a malloc'd buffer.
+// Why: in web-management mode the heap is tight (Wi-Fi + lwIP + httpd
+// + 4 KB upload buf + per-connection TCP buffers), and the dual-
+// representation form was peaking around 21 KB during save_tracks at
+// ~30 tracks. Observed failure: `save collection: ESP_ERR_NO_MEM`
+// retried 3× → uploaded file orphaned because the index commit never
+// landed. Streaming drops peak save heap to ~stdio buffer size (~1 KB).
+//
+// On-wire JSON format is byte-identical to the cJSON version — we
+// emit the same fields in the same order with the same number /
+// boolean / string spelling cJSON would have, just without the
+// intermediate tree.
+
+// JSON-escape and quote a string straight into the FILE*. Handles the
+// mandatory escapes (\" \\ \b \f \n \r \t) and any other control char
+// via \u00XX. Everything ≥0x20 except " and \ goes through verbatim
+// (incl. multi-byte UTF-8). Returns 0 on success, -1 if fwrite fails.
+static int fputs_json_escaped(FILE *f, const char *s) {
+    if (fputc('"', f) == EOF) return -1;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        unsigned char c = *p;
+        const char *esc = NULL;
+        switch (c) {
+            case '"':  esc = "\\\""; break;
+            case '\\': esc = "\\\\"; break;
+            case '\b': esc = "\\b";  break;
+            case '\f': esc = "\\f";  break;
+            case '\n': esc = "\\n";  break;
+            case '\r': esc = "\\r";  break;
+            case '\t': esc = "\\t";  break;
+        }
+        if (esc) {
+            if (fputs(esc, f) == EOF) return -1;
+        } else if (c < 0x20) {
+            if (fprintf(f, "\\u%04x", c) < 0) return -1;
+        } else {
+            if (fputc(c, f) == EOF) return -1;
+        }
+    }
+    if (fputc('"', f) == EOF) return -1;
+    return 0;
+}
+
+// Open a `.tmp` sibling of `final_path` for streaming write. Caller
+// commits with stream_commit() or aborts with stream_abort(). Returns
+// ESP_OK with *out_f set on success; *tmp_buf must be sized to hold
+// final_path + ".tmp" + NUL.
+static esp_err_t stream_open(const char *final_path,
+                             char *tmp_buf, size_t tmp_sz, FILE **out_f) {
+    int n = snprintf(tmp_buf, tmp_sz, "%s.tmp", final_path);
+    if (n <= 0 || (size_t)n >= tmp_sz) return ESP_ERR_INVALID_SIZE;
+    FILE *f = fopen(tmp_buf, "wb");
+    if (!f) {
+        ESP_LOGE(TAG, "fopen %s: errno=%d", tmp_buf, errno);
+        return ESP_FAIL;
+    }
+    *out_f = f;
+    return ESP_OK;
+}
+
+// Flush + close, then atomic-rename tmp → final. Same dance as
+// storage_write_atomic but split so the writer streams between open
+// and close.
+static esp_err_t stream_commit(FILE *f, const char *tmp_path, const char *final_path) {
+    int fflush_rc = fflush(f);
+    int fd = fileno(f);
+    if (fd >= 0) fsync(fd);
+    int close_rc = fclose(f);
+    if (fflush_rc != 0 || close_rc != 0) {
+        ESP_LOGE(TAG, "stream close %s: fflush=%d fclose=%d errno=%d",
+                 tmp_path, fflush_rc, close_rc, errno);
+        remove(tmp_path);
+        return ESP_FAIL;
+    }
+    if (remove(final_path) != 0 && errno != ENOENT) {
+        ESP_LOGE(TAG, "remove %s before rename: errno=%d", final_path, errno);
+        remove(tmp_path);
+        return ESP_FAIL;
+    }
+    if (rename(tmp_path, final_path) != 0) {
+        ESP_LOGE(TAG, "rename %s -> %s: errno=%d", tmp_path, final_path, errno);
+        remove(tmp_path);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static void stream_abort(FILE *f, const char *tmp_path) {
+    if (f) fclose(f);
+    remove(tmp_path);
+}
+
+// Convenience: ferror() on the FILE* covers any fwrite/fputc failure
+// that happened earlier — saves us checking every fputc return.
+#define STREAM_CHECK(f) do { if (ferror(f)) goto io_fail; } while (0)
 
 static esp_err_t save_playlists_locked(void) {
-    cJSON *root = cJSON_CreateObject();
-    if (!root) return ESP_ERR_NO_MEM;
-    cJSON_AddNumberToObject(root, "version", SCHEMA_VERSION);
-    cJSON *arr = cJSON_AddArrayToObject(root, "playlists");
+    char tmp_path[CONTENT_MAX_PATH_LEN + 16];
+    FILE *f = NULL;
+    esp_err_t err = stream_open(PLAYLISTS_PATH, tmp_path, sizeof(tmp_path), &f);
+    if (err != ESP_OK) return err;
 
+    fprintf(f, "{\"version\":%d,\"playlists\":[", SCHEMA_VERSION);
     for (size_t i = 0; i < s_playlist_count; i++) {
         playlist_t *p = &s_playlists[i];
-        cJSON *item = cJSON_CreateObject();
-        cJSON_AddNumberToObject(item, "id", p->id);
-        cJSON_AddStringToObject(item, "name", p->name);
-
-        cJSON *tids = cJSON_AddArrayToObject(item, "tracks");
+        if (i > 0) fputc(',', f);
+        fprintf(f, "{\"id\":%u,\"name\":", (unsigned)p->id);
+        if (fputs_json_escaped(f, p->name) < 0) goto io_fail;
+        fputs(",\"tracks\":[", f);
         for (uint16_t k = 0; k < p->track_count; k++) {
-            cJSON_AddItemToArray(tids, cJSON_CreateNumber(p->track_ids[k]));
+            if (k > 0) fputc(',', f);
+            fprintf(f, "%u", (unsigned)p->track_ids[k]);
         }
-
-        cJSON *cfg = cJSON_AddObjectToObject(item, "config");
-        cJSON_AddNumberToObject(cfg, "resume_mode",  (int)p->config.resume_mode);
-        cJSON_AddBoolToObject  (cfg, "auto_advance", p->config.auto_advance);
-
-        cJSON_AddItemToArray(arr, item);
+        fprintf(f, "],\"config\":{\"resume_mode\":%d,\"auto_advance\":%s}}",
+                (int)p->config.resume_mode,
+                p->config.auto_advance ? "true" : "false");
+        STREAM_CHECK(f);
     }
+    fputs("]}", f);
+    STREAM_CHECK(f);
 
-    char *text = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!text) return ESP_ERR_NO_MEM;
-    esp_err_t err = storage_write_atomic(PLAYLISTS_PATH, text, strlen(text));
-    free(text);
-    return err;
+    return stream_commit(f, tmp_path, PLAYLISTS_PATH);
+io_fail:
+    ESP_LOGE(TAG, "save_playlists: write failed errno=%d", errno);
+    stream_abort(f, tmp_path);
+    return (errno == ENOMEM) ? ESP_ERR_NO_MEM : ESP_FAIL;
 }
 
 static esp_err_t save_cards_locked(void) {
-    cJSON *root = cJSON_CreateObject();
-    if (!root) return ESP_ERR_NO_MEM;
-    cJSON_AddNumberToObject(root, "version", SCHEMA_VERSION);
-    cJSON *arr = cJSON_AddArrayToObject(root, "cards");
+    char tmp_path[CONTENT_MAX_PATH_LEN + 16];
+    FILE *f = NULL;
+    esp_err_t err = stream_open(CARDS_PATH, tmp_path, sizeof(tmp_path), &f);
+    if (err != ESP_OK) return err;
 
+    fprintf(f, "{\"version\":%d,\"cards\":[", SCHEMA_VERSION);
     char hex[CONTENT_MAX_UID_LEN * 2 + 1];
     for (size_t i = 0; i < s_card_count; i++) {
         card_binding_t *c = &s_cards[i];
         uid_to_hex(c->uid, c->uid_len, hex, sizeof(hex));
-        cJSON *item = cJSON_CreateObject();
-        cJSON_AddStringToObject(item, "uid", hex);
-        cJSON_AddNumberToObject(item, "playlist_id", c->playlist_id);
-        cJSON_AddItemToArray(arr, item);
+        if (i > 0) fputc(',', f);
+        fputs("{\"uid\":", f);
+        if (fputs_json_escaped(f, hex) < 0) goto io_fail;
+        fprintf(f, ",\"playlist_id\":%u}", (unsigned)c->playlist_id);
+        STREAM_CHECK(f);
     }
+    fputs("]}", f);
+    STREAM_CHECK(f);
 
-    char *text = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!text) return ESP_ERR_NO_MEM;
-    esp_err_t err = storage_write_atomic(CARDS_PATH, text, strlen(text));
-    free(text);
-    return err;
+    return stream_commit(f, tmp_path, CARDS_PATH);
+io_fail:
+    ESP_LOGE(TAG, "save_cards: write failed errno=%d", errno);
+    stream_abort(f, tmp_path);
+    return (errno == ENOMEM) ? ESP_ERR_NO_MEM : ESP_FAIL;
 }
 
 static esp_err_t save_states_locked(void) {
-    cJSON *root = cJSON_CreateObject();
-    if (!root) return ESP_ERR_NO_MEM;
-    cJSON_AddNumberToObject(root, "version", SCHEMA_VERSION);
-    cJSON *arr = cJSON_AddArrayToObject(root, "states");
+    char tmp_path[CONTENT_MAX_PATH_LEN + 16];
+    FILE *f = NULL;
+    esp_err_t err = stream_open(STATE_PATH, tmp_path, sizeof(tmp_path), &f);
+    if (err != ESP_OK) return err;
 
+    fprintf(f, "{\"version\":%d,\"states\":[", SCHEMA_VERSION);
     for (size_t i = 0; i < s_state_count; i++) {
         playback_state_t *s = &s_states[i];
-        cJSON *item = cJSON_CreateObject();
-        cJSON_AddNumberToObject(item, "playlist_id", s->playlist_id);
-        cJSON_AddNumberToObject(item, "track_index", s->track_index);
-        cJSON_AddNumberToObject(item, "position_ms", s->position_ms);
-        cJSON_AddNumberToObject(item, "updated_at",  s->updated_at_unix);
-        cJSON_AddItemToArray(arr, item);
+        if (i > 0) fputc(',', f);
+        fprintf(f,
+                "{\"playlist_id\":%u,\"track_index\":%u,"
+                "\"position_ms\":%u,\"updated_at\":%u}",
+                (unsigned)s->playlist_id,
+                (unsigned)s->track_index,
+                (unsigned)s->position_ms,
+                (unsigned)s->updated_at_unix);
+        STREAM_CHECK(f);
     }
+    fputs("]}", f);
+    STREAM_CHECK(f);
 
-    char *text = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!text) return ESP_ERR_NO_MEM;
-    esp_err_t err = storage_write_atomic(STATE_PATH, text, strlen(text));
-    free(text);
-    return err;
+    return stream_commit(f, tmp_path, STATE_PATH);
+io_fail:
+    ESP_LOGE(TAG, "save_states: write failed errno=%d", errno);
+    stream_abort(f, tmp_path);
+    return (errno == ENOMEM) ? ESP_ERR_NO_MEM : ESP_FAIL;
 }
 
 static esp_err_t save_tracks_locked(void) {
-    cJSON *root = cJSON_CreateObject();
-    if (!root) return ESP_ERR_NO_MEM;
-    cJSON_AddNumberToObject(root, "version", SCHEMA_VERSION);
-    cJSON *arr = cJSON_AddArrayToObject(root, "tracks");
+    char tmp_path[CONTENT_MAX_PATH_LEN + 16];
+    FILE *f = NULL;
+    esp_err_t err = stream_open(TRACKS_PATH, tmp_path, sizeof(tmp_path), &f);
+    if (err != ESP_OK) return err;
 
+    fprintf(f, "{\"version\":%d,\"tracks\":[", SCHEMA_VERSION);
+    bool first = true;
     for (size_t i = 0; i < s_track_count; i++) {
         track_entry_t *t = &s_tracks[i];
         if (t->pending) continue;   // skip in-flight uploads
-        cJSON *item = cJSON_CreateObject();
-        cJSON_AddNumberToObject(item, "id",   t->id);
-        cJSON_AddStringToObject(item, "path", t->path);
+        if (!first) fputc(',', f);
+        first = false;
+        fprintf(f, "{\"id\":%u,\"path\":", (unsigned)t->id);
+        if (fputs_json_escaped(f, t->path) < 0) goto io_fail;
         // Metadata: omit unknown fields entirely rather than writing
         // empty strings / zero values. Keeps tracks.json small and
         // round-trips cleanly via json_strdup_if_set on load.
-        if (t->title)        cJSON_AddStringToObject(item, "title",        t->title);
-        if (t->artist)       cJSON_AddStringToObject(item, "artist",       t->artist);
-        if (t->album)        cJSON_AddStringToObject(item, "album",        t->album);
-        if (t->track_number) cJSON_AddNumberToObject(item, "track_number", t->track_number);
-        if (t->year)         cJSON_AddNumberToObject(item, "year",         t->year);
-        if (t->duration_ms)  cJSON_AddNumberToObject(item, "duration_ms",  t->duration_ms);
-        if (t->sample_rate)  cJSON_AddNumberToObject(item, "sample_rate",  t->sample_rate);
-        if (t->channels)     cJSON_AddNumberToObject(item, "channels",     t->channels);
-        cJSON_AddItemToArray(arr, item);
+        if (t->title) {
+            fputs(",\"title\":", f);
+            if (fputs_json_escaped(f, t->title) < 0) goto io_fail;
+        }
+        if (t->artist) {
+            fputs(",\"artist\":", f);
+            if (fputs_json_escaped(f, t->artist) < 0) goto io_fail;
+        }
+        if (t->album) {
+            fputs(",\"album\":", f);
+            if (fputs_json_escaped(f, t->album) < 0) goto io_fail;
+        }
+        if (t->track_number) fprintf(f, ",\"track_number\":%u", (unsigned)t->track_number);
+        if (t->year)         fprintf(f, ",\"year\":%u",         (unsigned)t->year);
+        if (t->duration_ms)  fprintf(f, ",\"duration_ms\":%u",  (unsigned)t->duration_ms);
+        if (t->sample_rate)  fprintf(f, ",\"sample_rate\":%u",  (unsigned)t->sample_rate);
+        if (t->channels)     fprintf(f, ",\"channels\":%u",     (unsigned)t->channels);
+        fputc('}', f);
+        STREAM_CHECK(f);
     }
+    fputs("]}", f);
+    STREAM_CHECK(f);
 
-    char *text = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!text) return ESP_ERR_NO_MEM;
-    esp_err_t err = storage_write_atomic(TRACKS_PATH, text, strlen(text));
-    free(text);
-    return err;
+    return stream_commit(f, tmp_path, TRACKS_PATH);
+io_fail:
+    ESP_LOGE(TAG, "save_tracks: write failed errno=%d", errno);
+    stream_abort(f, tmp_path);
+    return (errno == ENOMEM) ? ESP_ERR_NO_MEM : ESP_FAIL;
 }
 
 // ---- lifecycle ----
+
+// Forward decl: audit_locked is defined in the consistency-audit
+// section further down, but content_init's boot-time sweep needs to
+// call it under the mutex right after load_*.
+static void audit_locked(void);
 
 esp_err_t content_init(void) {
     s_mutex = xSemaphoreCreateMutex();
@@ -539,6 +703,14 @@ esp_err_t content_init(void) {
     ESP_LOGI(TAG, "loaded: playlists=%u cards=%u tracks=%u states=%u",
              (unsigned)s_playlist_count, (unsigned)s_card_count,
              (unsigned)s_track_count,    (unsigned)s_state_count);
+
+    // Boot-time consistency sweep. Doesn't modify anything — just
+    // records what's inconsistent so the SPA can surface it and the
+    // user can choose to repair. See content_run_audit / content_-
+    // repair_orphans + GET/POST /api/audit.
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    audit_locked();
+    xSemaphoreGive(s_mutex);
     return ESP_OK;
 }
 
@@ -556,6 +728,263 @@ esp_err_t content_save_collection(content_collection_t c) {
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "save collection %d: %s", (int)c, esp_err_to_name(err));
     }
+    return err;
+}
+
+// ---- consistency audit ----
+
+static content_audit_t s_audit;
+static bool            s_audit_valid = false;
+
+// Forward decls for helpers defined further down the file (track
+// id lookup, mp3-ext check, dir-scan, string-array free).
+static int  find_track_by_id_locked(uint16_t track_id);
+static int  find_track_locked(const char *path);
+static bool has_mp3_extension(const char *name);
+static void track_entry_free_strings(track_entry_t *t);
+#define MUSIC_SCAN_MAX_DEPTH_AUDIT  3   // matches reindex helper's depth cap
+static void scan_orphan_files_locked(const char *dir, int depth);
+
+// Mark an entry as "unknown" if title/artist/album are all empty.
+// We can't tell from in-memory state alone whether metadata was
+// never set vs. cleared — but the broken-session pattern always
+// left ALL three blank simultaneously, so this is a reliable
+// signal. Track number / year being zero is normal and isn't
+// counted.
+static bool track_metadata_missing(const track_entry_t *t) {
+    return (!t->title  || !*t->title) &&
+           (!t->artist || !*t->artist) &&
+           (!t->album  || !*t->album);
+}
+
+static void audit_locked(void) {
+    memset(&s_audit, 0, sizeof(s_audit));
+
+    // Pass 1: find tracks with no metadata. Cap at AUDIT_MAX_UNKNOWN
+    // so we never blow the audit buffer on a totally-blank library —
+    // truncated flag tells the SPA there's more.
+    for (size_t i = 0; i < s_track_count; i++) {
+        track_entry_t *t = &s_tracks[i];
+        if (t->pending) continue;
+        if (!track_metadata_missing(t)) continue;
+
+        if (s_audit.unknown_count >= CONTENT_AUDIT_MAX_UNKNOWN) {
+            s_audit.truncated = true;
+            break;
+        }
+        audit_unknown_track_t *u = &s_audit.unknown[s_audit.unknown_count++];
+        u->id = t->id;
+        strncpy(u->path, t->path, sizeof(u->path) - 1);
+        u->path[sizeof(u->path) - 1] = '\0';
+        struct stat st;
+        u->file_exists = (stat(t->path, &st) == 0 && S_ISREG(st.st_mode));
+    }
+
+    // Pass 2: walk every playlist's track_ids[] and flag any that
+    // don't resolve to a live track entry. find_track_by_id_locked
+    // already skips pending entries (which is what we want — a
+    // pending upload is in flight, not dangling).
+    for (size_t i = 0; i < s_playlist_count; i++) {
+        playlist_t *p = &s_playlists[i];
+        for (uint16_t k = 0; k < p->track_count; k++) {
+            uint16_t tid = p->track_ids[k];
+            if (find_track_by_id_locked(tid) >= 0) continue;
+
+            if (s_audit.dangling_count >= CONTENT_AUDIT_MAX_DANGLING) {
+                s_audit.truncated = true;
+                break;
+            }
+            audit_dangling_ref_t *d = &s_audit.dangling[s_audit.dangling_count++];
+            d->playlist_id = p->id;
+            d->track_id    = tid;
+        }
+    }
+
+    // Pass 3: walk /sdcard/music looking for .mp3 files that don't
+    // have a corresponding track row. Inverse of the dangling-ref
+    // check: file exists, no entry in the index.
+    scan_orphan_files_locked(MUSIC_DIR, 0);
+
+    s_audit.run_at_unix = (uint32_t)time(NULL);
+    s_audit_valid = true;
+
+    ESP_LOGI(TAG, "audit: unknown=%u dangling=%u orphan_sd=%u%s",
+             (unsigned)s_audit.unknown_count,
+             (unsigned)s_audit.dangling_count,
+             (unsigned)s_audit.orphan_sd_count,
+             s_audit.truncated ? " (truncated)" : "");
+}
+
+// Walk a directory recursively, recording any .mp3 file whose path
+// is NOT present as a track row in s_tracks. Cheap O(files × tracks)
+// but library sizes are bounded.
+static void scan_orphan_files_locked(const char *dir, int depth) {
+    if (depth > MUSIC_SCAN_MAX_DEPTH_AUDIT) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+
+    struct dirent *entry;
+    char full[CONTENT_MAX_PATH_LEN];
+    while ((entry = readdir(d)) != NULL) {
+        if (entry->d_name[0] == '.') continue;
+        int n = snprintf(full, sizeof(full), "%s/%s", dir, entry->d_name);
+        if (n < 0 || (size_t)n >= sizeof(full)) continue;
+
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+
+        if (S_ISDIR(st.st_mode)) {
+            scan_orphan_files_locked(full, depth + 1);
+            continue;
+        }
+        if (!S_ISREG(st.st_mode))     continue;
+        if (!has_mp3_extension(full)) continue;
+        if (find_track_locked(full) >= 0) continue;   // file IS in index
+
+        if (s_audit.orphan_sd_count >= CONTENT_AUDIT_MAX_ORPHAN_SD) {
+            s_audit.truncated = true;
+            break;
+        }
+        char *slot = s_audit.orphan_sd[s_audit.orphan_sd_count++];
+        strncpy(slot, full, CONTENT_MAX_PATH_LEN - 1);
+        slot[CONTENT_MAX_PATH_LEN - 1] = '\0';
+    }
+    closedir(d);
+}
+
+esp_err_t content_run_audit(void) {
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    audit_locked();
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+void content_get_audit_summary(content_audit_summary_t *out) {
+    if (!out) return;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    out->valid           = s_audit_valid;
+    out->unknown_count   = s_audit.unknown_count;
+    out->dangling_count  = s_audit.dangling_count;
+    out->orphan_sd_count = s_audit.orphan_sd_count;
+    out->truncated       = s_audit.truncated;
+    out->run_at_unix     = s_audit.run_at_unix;
+    xSemaphoreGive(s_mutex);
+}
+
+esp_err_t content_get_audit_unknown_at(uint16_t i, audit_unknown_track_t *out) {
+    if (!out) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (!s_audit_valid || i >= s_audit.unknown_count) {
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_NOT_FOUND;
+    }
+    *out = s_audit.unknown[i];
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+esp_err_t content_get_audit_dangling_at(uint16_t i, audit_dangling_ref_t *out) {
+    if (!out) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (!s_audit_valid || i >= s_audit.dangling_count) {
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_NOT_FOUND;
+    }
+    *out = s_audit.dangling[i];
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+esp_err_t content_get_audit_orphan_at(uint16_t i, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (!s_audit_valid || i >= s_audit.orphan_sd_count) {
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_NOT_FOUND;
+    }
+    strncpy(out, s_audit.orphan_sd[i], out_sz - 1);
+    out[out_sz - 1] = '\0';
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
+// Strip dangling track_ids from each playlist. In-place compaction:
+// shifts down the rest of track_ids[] when we drop one. Returns the
+// number of entries removed across all playlists.
+static uint16_t prune_dangling_refs_locked(void) {
+    uint16_t removed = 0;
+    for (size_t i = 0; i < s_playlist_count; i++) {
+        playlist_t *p = &s_playlists[i];
+        uint16_t w = 0;
+        for (uint16_t r = 0; r < p->track_count; r++) {
+            uint16_t tid = p->track_ids[r];
+            if (find_track_by_id_locked(tid) < 0) {
+                removed++;
+                continue;   // drop
+            }
+            if (w != r) p->track_ids[w] = p->track_ids[r];
+            w++;
+        }
+        p->track_count = w;
+    }
+    return removed;
+}
+
+// Drop "unknown" track rows whose path doesn't resolve on SD. The
+// row is purely orphaned at that point — file gone, metadata gone,
+// nothing to recover. Tracks with a file still present are left
+// alone (user can choose to delete or re-tag via the normal flow).
+static uint16_t drop_ghost_tracks_locked(void) {
+    uint16_t dropped = 0;
+    size_t w = 0;
+    for (size_t r = 0; r < s_track_count; r++) {
+        track_entry_t *t = &s_tracks[r];
+        bool is_ghost = !t->pending
+                        && track_metadata_missing(t)
+                        && access(t->path, F_OK) != 0;
+        if (is_ghost) {
+            track_entry_free_strings(t);
+            dropped++;
+            continue;
+        }
+        if (w != r) s_tracks[w] = s_tracks[r];
+        w++;
+    }
+    s_track_count = w;
+    return dropped;
+}
+
+esp_err_t content_repair_orphans(uint16_t *out_pruned_refs,
+                                 uint16_t *out_dropped_tracks) {
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    uint16_t pruned = prune_dangling_refs_locked();
+    uint16_t dropped = drop_ghost_tracks_locked();
+    // Run a second prune pass: dropping ghost tracks may have created
+    // new dangling refs in playlists that pointed at them.
+    if (dropped > 0) {
+        pruned += prune_dangling_refs_locked();
+    }
+    xSemaphoreGive(s_mutex);
+
+    if (out_pruned_refs)    *out_pruned_refs    = pruned;
+    if (out_dropped_tracks) *out_dropped_tracks = dropped;
+
+    if (pruned == 0 && dropped == 0) {
+        ESP_LOGI(TAG, "audit repair: nothing to do");
+    } else {
+        ESP_LOGI(TAG, "audit repair: pruned %u playlist refs, dropped %u ghost tracks",
+                 (unsigned)pruned, (unsigned)dropped);
+    }
+
+    // Persist whichever collections actually changed.
+    esp_err_t err = ESP_OK;
+    if (pruned > 0)  err = content_save_collection(CONTENT_COLL_PLAYLISTS);
+    if (err == ESP_OK && dropped > 0) {
+        err = content_save_collection(CONTENT_COLL_TRACKS);
+    }
+    // Re-audit so callers see fresh counts. Even on save failure —
+    // the in-memory state has already changed.
+    content_run_audit();
     return err;
 }
 
@@ -748,8 +1177,7 @@ esp_err_t content_create_playlist(const char *name, uint16_t *id_out) {
     xSemaphoreGive(s_mutex);
 
     if (id_out) *id_out = new_id;
-    request_save(CONTENT_COLL_PLAYLISTS);
-    return ESP_OK;
+    return save_now(CONTENT_COLL_PLAYLISTS);
 }
 
 esp_err_t content_add_track_to_playlist(uint16_t id, uint16_t track_id) {
@@ -775,8 +1203,7 @@ esp_err_t content_add_track_to_playlist(uint16_t id, uint16_t track_id) {
     p->track_ids[p->track_count++] = track_id;
     xSemaphoreGive(s_mutex);
 
-    request_save(CONTENT_COLL_PLAYLISTS);
-    return ESP_OK;
+    return save_now(CONTENT_COLL_PLAYLISTS);
 }
 
 esp_err_t content_set_playlist_config(uint16_t id, playlist_config_t cfg) {
@@ -785,8 +1212,8 @@ esp_err_t content_set_playlist_config(uint16_t id, playlist_config_t cfg) {
     esp_err_t err = p ? ESP_OK : ESP_ERR_NOT_FOUND;
     if (p) p->config = cfg;
     xSemaphoreGive(s_mutex);
-    if (err == ESP_OK) request_save(CONTENT_COLL_PLAYLISTS);
-    return err;
+    if (err != ESP_OK) return err;
+    return save_now(CONTENT_COLL_PLAYLISTS);
 }
 
 // Remove *every* binding matching this UID. Returns how many entries
@@ -829,8 +1256,7 @@ esp_err_t content_bind_card(const uint8_t *uid, uint8_t uid_len, uint16_t playli
     c->playlist_id = playlist_id;
     xSemaphoreGive(s_mutex);
 
-    request_save(CONTENT_COLL_CARDS);
-    return ESP_OK;
+    return save_now(CONTENT_COLL_CARDS);
 }
 
 esp_err_t content_unbind_card(const uint8_t *uid, uint8_t uid_len) {
@@ -838,8 +1264,8 @@ esp_err_t content_unbind_card(const uint8_t *uid, uint8_t uid_len) {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     size_t removed = remove_card_entries_locked(uid, uid_len);
     xSemaphoreGive(s_mutex);
-    if (removed > 0) request_save(CONTENT_COLL_CARDS);
-    return ESP_OK;   // idempotent: missing UID is not an error
+    if (removed == 0) return ESP_OK;   // idempotent: missing UID is not an error
+    return save_now(CONTENT_COLL_CARDS);
 }
 
 esp_err_t content_rename_playlist(uint16_t id, const char *new_name) {
@@ -852,8 +1278,8 @@ esp_err_t content_rename_playlist(uint16_t id, const char *new_name) {
         p->name[sizeof(p->name) - 1] = '\0';
     }
     xSemaphoreGive(s_mutex);
-    if (err == ESP_OK) request_save(CONTENT_COLL_PLAYLISTS);
-    return err;
+    if (err != ESP_OK) return err;
+    return save_now(CONTENT_COLL_PLAYLISTS);
 }
 
 esp_err_t content_delete_playlist(uint16_t id) {
@@ -910,18 +1336,28 @@ esp_err_t content_delete_playlist(uint16_t id) {
 
     xSemaphoreGive(s_mutex);
 
-    // Save every affected collection. Each call queues a save request
-    // that storage/ processes asynchronously.
-    request_save(CONTENT_COLL_PLAYLISTS);
-    if (cards_changed) request_save(CONTENT_COLL_CARDS);
-    if (state_changed) request_save(CONTENT_COLL_STATE);
-    return ESP_OK;
+    // Save every affected collection synchronously. Best-effort: we
+    // run all three saves even if an earlier one fails, so the on-disk
+    // state stays as consistent as possible — but return the first
+    // error to the caller so the API can surface it. Re-issuing the
+    // DELETE is safe (in-memory playlist is already gone → ESP_ERR_NOT_FOUND)
+    // but the cascaded cards/state writes can still be retried by
+    // editing/replaying those endpoints if needed.
+    esp_err_t err = save_now(CONTENT_COLL_PLAYLISTS);
+    if (cards_changed) {
+        esp_err_t e2 = save_now(CONTENT_COLL_CARDS);
+        if (err == ESP_OK) err = e2;
+    }
+    if (state_changed) {
+        esp_err_t e3 = save_now(CONTENT_COLL_STATE);
+        if (err == ESP_OK) err = e3;
+    }
+    return err;
 }
 
-// Forward declarations — implementations are in the indexer section
-// below but these are needed by mutators defined earlier.
-static int  find_track_locked(const char *path);
-static void track_entry_free_strings(track_entry_t *t);
+// (forward decls for find_track_locked / track_entry_free_strings
+// moved up next to the audit forwards near content_save_collection
+// so the audit machinery defined above can resolve them).
 
 static int find_track_by_id_locked(uint16_t track_id) {
     if (track_id == 0) return -1;
@@ -965,8 +1401,8 @@ esp_err_t content_set_track_metadata(uint16_t track_id,
     if (!keep_track_number) t->track_number = track_number;
     if (!keep_year)         t->year         = year;
     xSemaphoreGive(s_mutex);
-    if (err == ESP_OK) request_save(CONTENT_COLL_TRACKS);
-    return err;
+    if (err != ESP_OK) return err;
+    return save_now(CONTENT_COLL_TRACKS);
 }
 
 // --- new-track reservation (upload flow) ------------------------------
@@ -1079,8 +1515,8 @@ esp_err_t content_commit_new_track(uint16_t track_id) {
     esp_err_t err = (idx >= 0) ? ESP_OK : ESP_ERR_NOT_FOUND;
     if (err == ESP_OK) s_tracks[idx].pending = false;
     xSemaphoreGive(s_mutex);
-    if (err == ESP_OK) request_save(CONTENT_COLL_TRACKS);
-    return err;
+    if (err != ESP_OK) return err;
+    return save_now(CONTENT_COLL_TRACKS);
 }
 
 esp_err_t content_abort_new_track(uint16_t track_id) {
@@ -1124,8 +1560,7 @@ esp_err_t content_delete_track(uint16_t track_id) {
         ESP_LOGW(TAG, "unlink(%s) errno=%d", path_copy, errno);
     }
 
-    request_save(CONTENT_COLL_TRACKS);
-    return ESP_OK;
+    return save_now(CONTENT_COLL_TRACKS);
 }
 
 esp_err_t content_replace_playlist_tracks(uint16_t id,
@@ -1168,8 +1603,7 @@ esp_err_t content_replace_playlist_tracks(uint16_t id,
 
     free(old_ids);
 
-    request_save(CONTENT_COLL_PLAYLISTS);
-    return ESP_OK;
+    return save_now(CONTENT_COLL_PLAYLISTS);
 }
 
 // ---- file indexer (Phase 2b) ----
@@ -1316,6 +1750,10 @@ esp_err_t content_set_playback_state(uint16_t id, uint16_t track_index,
     found->updated_at_unix = (uint32_t)time(NULL);
     xSemaphoreGive(s_mutex);
 
-    request_save(CONTENT_COLL_STATE);
+    // Async: this is called from the playback task on track advance —
+    // blocking on FatFs would risk audio glitches. Persistence is
+    // best-effort here (worst case: next boot resumes from start of
+    // the playlist instead of last position).
+    request_save_async(CONTENT_COLL_STATE);
     return ESP_OK;
 }

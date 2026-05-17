@@ -27,7 +27,6 @@
 
 #include "led_strip.h"
 
-#include <math.h>
 #include <string.h>
 
 // --------------------------- configuration ---------------------------
@@ -55,7 +54,6 @@
 #define VOLUME_FADE_OUT_MS      500
 #define TRACK_HOLD_MS          5000
 #define TRACK_FADE_OUT_MS       500
-#define WEB_PULSE_PERIOD_MS    2000
 
 // Shutdown: the encoder-hold priming animation fills the ring one LED at
 // a time over 2 s (3 s → 5 s of hold). At 5 s the user has committed;
@@ -454,14 +452,14 @@ static void render_track_bar(float fade) {
 }
 
 static void render_web_pulse(void) {
-    // Breathing sine wave, period WEB_PULSE_PERIOD_MS, range [0.1, 1.0].
-    uint32_t elapsed = pdTICKS_TO_MS(xTaskGetTickCount() - s_web_start_tick);
-    float t = (float)(elapsed % WEB_PULSE_PERIOD_MS) / (float)WEB_PULSE_PERIOD_MS;
-    float amp = (sinf(t * 2.0f * (float)M_PI) + 1.0f) * 0.5f;
-    float b = 0.1f + 0.9f * amp;
+    // Solid blue while web-management mode is active. Was a 2-second
+    // breathing sine wave originally, but at 33 Hz on Core 0 (same
+    // core as Wi-Fi + HTTPD) the constant refresh was eating into
+    // request-handling responsiveness during web mode. Static
+    // rendering only redraws when the state transitions in/out;
+    // see ring_state_is_animated.
     for (int i = 0; i < LEDS_RING_COUNT; i++) {
-        led_strip_set_pixel(s_ring, i,
-            scale_u8(WEB_R, b), scale_u8(WEB_G, b), scale_u8(WEB_B, b));
+        led_strip_set_pixel(s_ring, i, WEB_R, WEB_G, WEB_B);
     }
 }
 
@@ -513,11 +511,11 @@ static bool ring_state_is_animated(ring_state_t s) {
     switch (s) {
         case RING_OFF:               return false;   // black, doesn't change
         case RING_ERROR:             return false;   // static red pattern
+        case RING_WEB_PULSE:         return false;   // solid blue, static
         case RING_SHUTDOWN_FADE:     return !s_shutdown_fade_halted;  // fading then static
         case RING_BOOT_PREVIEW:
         case RING_VOLUME_SHOW:
         case RING_TRACK_SHOW:
-        case RING_WEB_PULSE:
         case RING_SHUTDOWN_PRIMING:  return true;
     }
     return false;

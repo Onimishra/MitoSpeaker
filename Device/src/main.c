@@ -46,13 +46,15 @@ static void publish_led_error(uint8_t code) {
 }
 
 void app_main(void) {
-    // Dev-only: USB-CDC (native USB-JTAG-Serial on ESP32-S3) de-enumerates
-    // on reset, so PlatformIO's monitor misses ~500ms of early boot logs
-    // after `pio run -t upload && pio device monitor`. Give the monitor
-    // time to reconnect before we start logging anything we care about.
-    // Remove this before shipping.
-    vTaskDelay(pdMS_TO_TICKS(3000));
-
+    // Note: there used to be a 3 s vTaskDelay here as a dev workaround
+    // for USB-CDC re-enumeration eating early boot logs after upload.
+    // It blocked LEDs / audio init by the same 3 s, which was very
+    // noticeable on battery cold-starts where nothing on the device
+    // lit up until well after the power button was released. The
+    // monitor-reconnect trick is still useful in development; if you
+    // need it, run `pio device monitor` *before* `pio run -t upload`,
+    // or insert `vTaskDelay(pdMS_TO_TICKS(2000));` locally and don't
+    // commit it.
     ESP_LOGI(TAG, "Mito firmware booting");
 
     // NVS partition — used by playback for volume persistence today; Wi-Fi

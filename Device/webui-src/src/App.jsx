@@ -8,6 +8,7 @@ import { api, ApiError, devMock } from './api.js';
 
 import { AppSidebar }   from './components/AppSidebar.jsx';
 import { DevToolbar }   from './components/DevToolbar.jsx';
+import { Button, Icon } from './components/Primitives.jsx';
 
 import { LibraryView }    from './views/LibraryView.jsx';
 import { PlaylistDetail } from './views/PlaylistDetail.jsx';
@@ -98,23 +99,42 @@ export default function App() {
   }, []);
 
   // --- fetchers ---
+  // Auto-retries up to 3 times with backoff before showing the error
+  // screen. Covers the case where a transient server-side failure
+  // (heap pressure under Wi-Fi load, a slow SD read, etc.) returns
+  // a 5xx — the SPA used to lock into an error state that you could
+  // only escape by reloading the browser, which would just re-hit the
+  // same broken call. Now we silently retry, and if all attempts
+  // fail the error screen has a manual retry button so the user
+  // never gets locked out.
   const refresh = useCallback(async () => {
-    try {
-      const [pls, tks, cc] = await Promise.all([
-        api.listPlaylists(),
-        api.listTracks(),
-        api.currentCard(),
-      ]);
-      setPlaylists(pls);
-      setTracks(tks);
-      setCurrentCard(cc);
-      setStatus('ready');
-    } catch (e) {
-      const msg = e instanceof ApiError
-        ? `API error ${e.status}${e.body?.error ? `: ${e.body.error}` : ''}`
-        : `Can't reach the device. Are you on the Mito-Setup AP?`;
-      setError(msg);
-      setStatus('error');
+    setError(null);
+    setStatus(prev => prev === 'ready' ? prev : 'loading');
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const [pls, tks, cc] = await Promise.all([
+          api.listPlaylists(),
+          api.listTracks(),
+          api.currentCard(),
+        ]);
+        setPlaylists(pls);
+        setTracks(tks);
+        setCurrentCard(cc);
+        setStatus('ready');
+        return;
+      } catch (e) {
+        if (attempt >= maxAttempts) {
+          const msg = e instanceof ApiError
+            ? `API error ${e.status}${e.body?.error ? `: ${e.body.error}` : ''}`
+            : `Can't reach the device. Are you on the Mito-Setup AP?`;
+          setError(msg);
+          setStatus('error');
+          return;
+        }
+        // Backoff: 600 ms, 1500 ms before the final attempt.
+        await new Promise(r => setTimeout(r, 600 * attempt + 300));
+      }
     }
   }, []);
 
@@ -169,8 +189,15 @@ export default function App() {
         <div style={{ margin: 'auto', padding: 32, maxWidth: 480 }}>
           <div className="card card--raised" style={{ borderColor: 'var(--danger)' }}>
             <span className="label" style={{ color: 'var(--danger)' }}>Error</span>
-            <h3 style={{ margin: '8px 0 12px' }}>Could not load</h3>
-            <p style={{ margin: 0 }}>{error}</p>
+            <h3 style={{ margin: '8px 0 12px' }}>Couldn't load</h3>
+            <p style={{ margin: '0 0 18px', color: 'var(--fg-muted)', lineHeight: 1.5 }}>{error}</p>
+            <p style={{ margin: '0 0 18px', color: 'var(--fg-muted)', fontSize: 13, lineHeight: 1.5 }}>
+              We tried a few times. The device might just be busy — try again, or
+              check that you're still connected to the <strong>Mito-Setup</strong> Wi-Fi.
+            </p>
+            <Button variant="primary" onClick={refresh}>
+              <Icon name="arrow-right" size={14}/> Try again
+            </Button>
           </div>
         </div>
       </div>
@@ -188,6 +215,12 @@ export default function App() {
           onExit={handleExit}
           open={drawerOpen}
           onClose={() => setDrawerOpen(false)}
+          navigate={navigate}
+          activePlaylistId={
+            route.view === 'library' && route.rest[0] === 'playlist'
+              ? Number(route.rest[1])
+              : null
+          }
         />
         {drawerOpen && (
           <div className="sidebar-backdrop" onClick={() => setDrawerOpen(false)}/>

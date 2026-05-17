@@ -49,7 +49,14 @@ typedef enum {
     MSG_AUDIO_RESUME,
     MSG_AUDIO_STOP,
     MSG_AUDIO_SET_VOLUME,
+    MSG_AUDIO_PREFETCH_NEXT,   // audio: pre-open this path as the "next" track
+                               // so EOF of the current track can swap into it
+                               // gaplessly (auto-advance only). Payload uses
+                               // the audio_play variant; start_ms is ignored.
     MSG_AUDIO_TRACK_ENDED,
+    MSG_AUDIO_TRACK_ADVANCED,  // audio: gapless swap from prefetched-next →
+                               // current completed. playback updates index +
+                               // schedules the next prefetch.
     MSG_AUDIO_POSITION_TICK,
 
     // ---- web mode / lifecycle ----

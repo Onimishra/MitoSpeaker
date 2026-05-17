@@ -1,14 +1,4 @@
 dependencies:
-  abobija/rc522:
-    component_hash: 041887e58a81f8261aa370bd5f62b54edfe0396e226fb565ae14ce41af0ad891
-    dependencies:
-    - name: idf
-      require: private
-      version: ^5.0
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    version: 3.4.3
   chmorgan/esp-libhelix-mp3:
     component_hash: cbb76089dc2c5749f7b470e2e70aedc44c9da519e04eb9a67d4c7ec275229e53
     dependencies:
@@ -72,12 +62,11 @@ dependencies:
       type: idf
     version: 5.5.0
 direct_dependencies:
-- abobija/rc522
 - chmorgan/esp-libhelix-mp3
 - espressif/button
 - espressif/knob
 - espressif/led_strip
 - idf
-manifest_hash: 14a0db183542faf55f4173685ec2826b7d6296b64a997eeb464edee0848dcfed
+manifest_hash: 70b0bf4d4a536060e3b476b6380a128f96d7fe32630a1d6f1a719467b42c5de0
 target: esp32s3
 version: 2.0.0

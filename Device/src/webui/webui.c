@@ -26,8 +26,10 @@
 
 #include "esp_err.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_netif.h"
 #include "esp_random.h"
 #include "esp_wifi.h"
@@ -211,12 +213,23 @@ static esp_err_t handle_any(httpd_req_t *req) {
     bool is_root   = (path_len == 1 && path[0] == '/');
     bool is_manage = (path_len == 7 && strncmp(path, "/manage", 7) == 0);
 
+    // One line per request so we can correlate URIs with downstream
+    // httpd_sock_err lines. Without this, SPA-branch serves are silent
+    // and a hung /manage looks identical in the log to no request at all.
+    char host_dbg[64] = {0};
+    httpd_req_get_hdr_value_str(req, "Host", host_dbg, sizeof(host_dbg));
+    ESP_LOGI(TAG, "req '%s' host='%s'", req->uri, host_dbg);
+
     // SPA: explicit /manage path, or root on the friendly hostname.
     if (is_manage || (is_root && host_is_friendly_name(req))) {
         static const static_asset_t spa = {
             "/manage", "text/html; charset=utf-8", manage_html_start, manage_html_end
         };
-        return serve_embedded(req, &spa);
+        size_t spa_len = (size_t)(manage_html_end - manage_html_start);
+        ESP_LOGI(TAG, "  -> SPA bundle (%u bytes)", (unsigned)spa_len);
+        esp_err_t rc = serve_embedded(req, &spa);
+        ESP_LOGI(TAG, "  <- SPA serve rc=%s", esp_err_to_name(rc));
+        return rc;
     }
 
     // Anything else → captive landing. Includes the literal "/"
@@ -452,7 +465,24 @@ static void webui_task(void *arg) {
     ESP_LOGI(TAG, "task started, state=INACTIVE");
     msg_t msg;
     for (;;) {
-        if (xQueueReceive(s_queue, &msg, portMAX_DELAY) != pdTRUE) continue;
+        // Block on the queue but wake periodically while ACTIVE so we
+        // can log heap drift. Used to chase a heap leak observed during
+        // upload sessions — printing free heap on a fixed cadence lets
+        // us tell whether the loss correlates with captive probes
+        // alone, uploads, deletes, or something else. While INACTIVE
+        // the timeout is portMAX_DELAY so we stay fully event-driven.
+        TickType_t wait = (s_state == WEBUI_ACTIVE)
+            ? pdMS_TO_TICKS(5000) : portMAX_DELAY;
+        if (xQueueReceive(s_queue, &msg, wait) != pdTRUE) {
+            if (s_state == WEBUI_ACTIVE) {
+                ESP_LOGI(TAG, "heap: free=%u (internal=%u, dma=%u, min_ever=%u)",
+                         (unsigned)esp_get_free_heap_size(),
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+                         (unsigned)esp_get_minimum_free_heap_size());
+            }
+            continue;
+        }
         switch (msg.kind) {
             case MSG_CHORD_HELD_5S:
                 // Chord toggles the mode. Each chord publish fires only

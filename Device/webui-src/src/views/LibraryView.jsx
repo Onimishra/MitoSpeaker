@@ -8,7 +8,7 @@
 // Clicking a playlist tile navigates to #/library/playlist/:id and
 // PlaylistDetail takes over.
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Topbar } from '../components/Topbar.jsx';
 import { Badge, Button, Icon, NfcCard } from '../components/Primitives.jsx';
 import { TrackPickerModal } from '../components/TrackPicker.jsx';
@@ -17,7 +17,7 @@ import { TrackMetadataDialog } from '../components/TrackMetadataDialog.jsx';
 import { playlistColor, playlistUsesPaper } from '../utils/colors.js';
 import { groupTracksByAlbum } from '../utils/groupTracks.js';
 import { fmtDuration, fmtTotalDuration } from '../utils/format.js';
-import { api } from '../api.js';
+import { api, ApiError } from '../api.js';
 
 export function LibraryView({ playlists, tracks, navigate, refresh, onMenu }) {
   const [tab, setTab] = useState('playlists');
@@ -39,6 +39,8 @@ export function LibraryView({ playlists, tracks, navigate, refresh, onMenu }) {
           </Button>
         }
       />
+
+      <AuditBanner refresh={refresh}/>
 
       <div style={{
         display: 'flex', gap: 0,
@@ -161,19 +163,32 @@ function TracksTab({ tracks, playlists, refresh, onOpenPlaylist }) {
   const [query, setQuery] = useState('');
   const [menu, setMenu]   = useState(null); // { anchor, ids } | null
   const [editing, setEditing] = useState(null); // track object | null
+  // Album-bulk-delete state. `deletingIds` is a set of track ids that the
+  // user has asked to delete but the server hasn't yet acknowledged —
+  // we hide them from the rendered groups optimistically so the album
+  // visibly drains. `deletingKey` is the group.key currently being
+  // processed so we can show a progress label + disable the button on
+  // that one block. Serial loop (UploadView pattern): the device chokes
+  // if we fire all deletes in parallel.
+  const [deletingIds, setDeletingIds] = useState(() => new Set());
+  const [deletingKey, setDeletingKey] = useState(null);
+  const [deleteProgress, setDeleteProgress] = useState(null); // { done, total } | null
+
+  const visibleTracks = useMemo(
+    () => deletingIds.size === 0 ? tracks : tracks.filter(t => !deletingIds.has(t.id)),
+    [tracks, deletingIds],
+  );
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return tracks;
-    return tracks.filter(t => {
+    if (!q) return visibleTracks;
+    return visibleTracks.filter(t => {
       const hay = [t.title, t.artist, t.album].filter(Boolean).join(' ').toLowerCase();
       return hay.includes(q);
     });
-  }, [tracks, query]);
+  }, [visibleTracks, query]);
 
   const groups = useMemo(() => groupTracksByAlbum(filtered), [filtered]);
-
-  let lastArtist = null;
 
   async function onPickPlaylist(playlistId) {
     if (!menu) return;
@@ -190,6 +205,64 @@ function TracksTab({ tracks, playlists, refresh, onOpenPlaylist }) {
     } catch (e) {
       console.error('add to playlist failed', e);
       alert('Could not add tracks. Check the console.');
+    }
+  }
+
+  async function onDeleteAlbum(group) {
+    if (deletingKey) return;
+    const ids = group.tracks.map(t => t.id);
+    const ok = confirm(
+      `Delete the entire album "${group.album}" (${ids.length} track${ids.length === 1 ? '' : 's'})?\n\n`
+      + `Tracks are removed one at a time in the background to avoid overloading the device. `
+      + `Playlists that include any of these tracks will skip past the missing entries on playback.`,
+    );
+    if (!ok) return;
+    setDeletingKey(group.key);
+    setDeleteProgress({ done: 0, total: ids.length });
+    // Optimistic hide: mark all ids pending so the album visibly empties
+    // as soon as the user confirms. We still issue one DELETE per track
+    // sequentially so the server sees the same load it would for any
+    // single-track delete.
+    setDeletingIds(prev => {
+      const next = new Set(prev);
+      for (const id of ids) next.add(id);
+      return next;
+    });
+    // Per-track retry on 500: heap pressure during web mode can make
+    // tracks.json save fail transiently with ESP_ERR_NO_MEM. The server
+    // already retries internally a few times before responding 500;
+    // one more attempt here from the client (with a short wait) covers
+    // longer pressure windows. 4xx errors don't retry — they reflect
+    // a stable state (e.g. 404 because some other tab already deleted).
+    let failed = 0;
+    let lastError = null;
+    for (let i = 0; i < ids.length; i++) {
+      let attempt = 0;
+      while (true) {
+        try { await api.deleteTrack(ids[i]); break; }
+        catch (e) {
+          const retriable = e instanceof ApiError && e.status >= 500 && attempt < 2;
+          if (!retriable) {
+            console.error('delete track failed', ids[i], e);
+            failed++;
+            lastError = e;
+            break;
+          }
+          await new Promise(r => setTimeout(r, 400 * (attempt + 1)));
+          attempt++;
+        }
+      }
+      setDeleteProgress({ done: i + 1, total: ids.length });
+    }
+    setDeletingKey(null);
+    setDeleteProgress(null);
+    setDeletingIds(new Set());
+    await refresh();
+    if (failed > 0) {
+      const detail = lastError instanceof ApiError
+        ? `\n\nLast error: ${lastError.status} ${lastError.body?.error || ''}`
+        : '';
+      alert(`Deleted ${ids.length - failed} of ${ids.length} tracks. ${failed} failed — try again to retry the rest.${detail}`);
     }
   }
 
@@ -262,35 +335,20 @@ function TracksTab({ tracks, playlists, refresh, onOpenPlaylist }) {
         </div>
       )}
 
-      {groups.map(g => {
-        const artistChanged = g.artist !== lastArtist;
-        lastArtist = g.artist;
-        return (
-          <div key={g.key}>
-            {artistChanged && (
-              <div style={{
-                marginTop: 28, marginBottom: 10,
-                display: 'flex', alignItems: 'baseline', gap: 10,
-                paddingBottom: 6, borderBottom: '2px solid var(--ink-0)',
-              }}>
-                <h3 style={{
-                  margin: 0,
-                  fontFamily: 'var(--font-display)',
-                  fontSize: 22, letterSpacing: '-0.01em',
-                  fontStyle: 'italic',
-                }}>{g.artist}</h3>
-              </div>
-            )}
-            <AlbumBlock
-              group={g}
-              onAddAlbum={(e) => setMenu({ anchor: e.currentTarget, ids: g.tracks.map(t => t.id) })}
-              onAddTrack={(e, id) => setMenu({ anchor: e.currentTarget, ids: [id] })}
-              onEditTrack={(t) => setEditing(t)}
-              onDeleteTrack={onDeleteTrack}
-            />
-          </div>
-        );
-      })}
+      {groups.map(g => (
+        <AlbumBlock
+          key={g.key}
+          group={g}
+          onAddAlbum={(e) => setMenu({ anchor: e.currentTarget, ids: g.tracks.map(t => t.id) })}
+          onAddTrack={(e, id) => setMenu({ anchor: e.currentTarget, ids: [id] })}
+          onEditTrack={(t) => setEditing(t)}
+          onDeleteTrack={onDeleteTrack}
+          onDeleteAlbum={onDeleteAlbum}
+          deleting={deletingKey === g.key}
+          deleteBusy={deletingKey != null}
+          deleteProgress={deletingKey === g.key ? deleteProgress : null}
+        />
+      ))}
 
       {menu && (
         <AddToPlaylistMenu
@@ -312,7 +370,10 @@ function TracksTab({ tracks, playlists, refresh, onOpenPlaylist }) {
   );
 }
 
-function AlbumBlock({ group, onAddAlbum, onAddTrack, onEditTrack, onDeleteTrack }) {
+function AlbumBlock({
+  group, onAddAlbum, onAddTrack, onEditTrack, onDeleteTrack,
+  onDeleteAlbum, deleting, deleteBusy, deleteProgress,
+}) {
   return (
     <div style={{
       marginTop: 14,
@@ -320,6 +381,8 @@ function AlbumBlock({ group, onAddAlbum, onAddTrack, onEditTrack, onDeleteTrack 
       background: 'var(--paper-00)',
       borderRadius: 4,
       overflow: 'hidden',
+      opacity: deleting ? 0.6 : 1,
+      transition: 'opacity 120ms',
     }}>
       <div style={{
         padding: '10px 14px',
@@ -332,16 +395,38 @@ function AlbumBlock({ group, onAddAlbum, onAddTrack, onEditTrack, onDeleteTrack 
             {group.album}
           </div>
           <div style={{
+            fontSize: 13, color: 'var(--fg-muted)',
+            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            marginTop: 1, fontStyle: 'italic',
+          }}>
+            {group.artist}
+          </div>
+          <div style={{
             fontFamily: 'var(--font-mono)', fontSize: 11,
             color: 'var(--fg-subtle)', letterSpacing: '0.04em',
             marginTop: 2,
           }}>
             {group.year || '—'} · {group.tracks.length} track{group.tracks.length === 1 ? '' : 's'}
+            {deleting && deleteProgress && (
+              <> · deleting {deleteProgress.done}/{deleteProgress.total}…</>
+            )}
           </div>
         </div>
-        <Button size="sm" onClick={onAddAlbum}>
-          <Icon name="plus" size={14}/> Add to playlist
-        </Button>
+        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+          <Button size="sm" onClick={onAddAlbum} disabled={deleteBusy}>
+            <Icon name="plus" size={14}/> Add to playlist
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => onDeleteAlbum(group)}
+            disabled={deleteBusy}
+            title="Delete entire album"
+            style={{ color: 'var(--danger)' }}
+          >
+            <Icon name="trash-2" size={14}/>
+          </Button>
+        </div>
       </div>
       <div>
         {group.tracks.map((t, i) => (
@@ -385,6 +470,174 @@ function TrackRowBtn({ title, onClick, icon, danger }) {
         display: 'flex', alignItems: 'center', justifyContent: 'center',
         color: danger ? 'var(--danger)' : 'var(--fg)',
       }}><Icon name={icon} size={14}/></button>
+  );
+}
+
+/* ---------------- Audit banner ---------------- */
+
+// Shows above the tabs when the server's boot-time consistency
+// sweep found anything wrong with the persisted state — usually
+// playlist refs pointing at tracks that didn't survive the broken
+// upload sessions, or "unknown" track rows whose audio file is
+// gone. Repair button hits POST /api/audit/repair which prunes the
+// safe subset; truly orphaned audio files on SD are shown for
+// awareness but require manual decision.
+//
+// One fetch per Library mount. Hides itself if everything is clean.
+function AuditBanner({ refresh }) {
+  const [audit, setAudit]   = useState(null);
+  const [busy,  setBusy]    = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [lastFix, setLastFix] = useState(null); // { pruned, dropped } | null
+
+  useEffect(() => {
+    let cancelled = false;
+    api.getAudit()
+      .then(a => { if (!cancelled) setAudit(a); })
+      .catch(() => {/* old firmware: endpoint not present → hide */});
+    return () => { cancelled = true; };
+  }, []);
+
+  if (!audit) return null;
+  const total = (audit.unknown_tracks?.length || 0)
+              + (audit.dangling_refs?.length || 0)
+              + (audit.orphan_sd_files?.length || 0);
+  if (total === 0 && !lastFix) return null;
+
+  async function onRepair() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const r = await api.repairAudit();
+      setLastFix({ pruned: r.pruned_refs, dropped: r.dropped_tracks });
+      // Re-fetch audit so the lists shrink to what wasn't auto-fixed.
+      const a = await api.getAudit();
+      setAudit(a);
+      // Refresh the library so any newly-pruned playlist refs /
+      // dropped tracks disappear from the view.
+      refresh();
+    } catch (e) {
+      console.error('audit repair failed', e);
+      alert('Repair failed — check the console.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const stillBroken = (audit.unknown_tracks?.length || 0)
+                    + (audit.dangling_refs?.length || 0)
+                    + (audit.orphan_sd_files?.length || 0);
+
+  return (
+    <div style={{
+      margin: '14px 20px 0',
+      border: '1px solid var(--warn, #d4a017)',
+      background: 'var(--paper-1)',
+      borderRadius: 4,
+      padding: '12px 14px',
+    }}>
+      <div style={{
+        display: 'flex', alignItems: 'center', gap: 10,
+        justifyContent: 'space-between',
+      }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+          <Icon name="alert-triangle" size={16}/>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontWeight: 600, fontSize: 14 }}>
+              {stillBroken > 0
+                ? `Library has ${stillBroken} unresolved consistency issue${stillBroken === 1 ? '' : 's'}`
+                : 'Library consistency restored'}
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--fg-muted)', marginTop: 2 }}>
+              {lastFix && (
+                <>
+                  Repaired: pruned {lastFix.pruned} playlist ref{lastFix.pruned === 1 ? '' : 's'},
+                  dropped {lastFix.dropped} orphan track{lastFix.dropped === 1 ? '' : 's'}.
+                  {stillBroken > 0 && ' Some items remain — see details.'}
+                </>
+              )}
+              {!lastFix && (
+                <>
+                  Carried over from an earlier upload session that failed mid-write.
+                  &nbsp;Repair prunes broken playlist links and drops fully-orphaned
+                  track rows. Tracks whose audio file is still on SD are listed for
+                  your review.
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+          <Button size="sm" onClick={() => setExpanded(e => !e)}>
+            {expanded ? 'Hide' : 'Details'}
+          </Button>
+          {stillBroken > 0 && (
+            <Button size="sm" variant="primary" onClick={onRepair} disabled={busy}>
+              {busy ? 'Repairing…' : 'Repair'}
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {expanded && (
+        <div style={{
+          marginTop: 12,
+          fontSize: 13, lineHeight: 1.5,
+          borderTop: '1px solid var(--border)',
+          paddingTop: 10,
+          fontFamily: 'var(--font-mono)',
+        }}>
+          {(audit.dangling_refs?.length || 0) > 0 && (
+            <details style={{ marginBottom: 8 }}>
+              <summary style={{ cursor: 'pointer' }}>
+                {audit.dangling_refs.length} dangling playlist ref{audit.dangling_refs.length === 1 ? '' : 's'}
+              </summary>
+              <ul style={{ margin: '6px 0 0 20px', padding: 0 }}>
+                {audit.dangling_refs.map((d, i) => (
+                  <li key={i}>playlist&nbsp;{d.playlist_id} → track&nbsp;{d.track_id} (missing)</li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {(audit.unknown_tracks?.length || 0) > 0 && (
+            <details style={{ marginBottom: 8 }}>
+              <summary style={{ cursor: 'pointer' }}>
+                {audit.unknown_tracks.length} unknown-metadata track{audit.unknown_tracks.length === 1 ? '' : 's'}
+              </summary>
+              <ul style={{ margin: '6px 0 0 20px', padding: 0 }}>
+                {audit.unknown_tracks.map((u, i) => (
+                  <li key={i} style={{ wordBreak: 'break-all' }}>
+                    #{u.id} — {u.path} {u.file_exists ? '(file present)' : '(file missing → auto-drop)'}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {(audit.orphan_sd_files?.length || 0) > 0 && (
+            <details>
+              <summary style={{ cursor: 'pointer' }}>
+                {audit.orphan_sd_files.length} orphan file{audit.orphan_sd_files.length === 1 ? '' : 's'} on SD
+              </summary>
+              <ul style={{ margin: '6px 0 0 20px', padding: 0 }}>
+                {audit.orphan_sd_files.map((p, i) => (
+                  <li key={i} style={{ wordBreak: 'break-all' }}>{p}</li>
+                ))}
+              </ul>
+              <div style={{ marginTop: 6, color: 'var(--fg-muted)', fontFamily: 'var(--font-body)', fontSize: 12 }}>
+                These files exist on SD but aren't in the index. Repair leaves them
+                alone — the indexer's reindex flow can adopt them, or you can
+                delete them manually from a PC.
+              </div>
+            </details>
+          )}
+          {audit.truncated && (
+            <div style={{ marginTop: 8, color: 'var(--fg-muted)', fontFamily: 'var(--font-body)' }}>
+              List truncated — more issues exist beyond what's shown. Repair, then re-open Library.
+            </div>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 

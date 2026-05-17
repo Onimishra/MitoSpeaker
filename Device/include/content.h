@@ -3,7 +3,15 @@
 // The storage actor owns this state. Other modules read it through the
 // accessors below (which take a mutex internally and copy values out) and
 // ask for mutations through the mutator API (which updates in-RAM state
-// and publishes MSG_STATE_SAVE_REQUEST so storage's task writes JSON).
+// and then persists to JSON).
+//
+// Persistence is SYNCHRONOUS for user-facing mutations (everything called
+// from /api handlers): the mutator returns the JSON-write error so the
+// HTTP layer can surface a real status code. The mutator's contract is
+// "if I return ESP_OK, both RAM and disk are updated". Playback state
+// (content_set_playback_state) is the lone exception — it's called from
+// the audio task and posts MSG_STATE_SAVE_REQUEST to the storage actor
+// asynchronously to avoid blocking on FatFs during audio playback.
 //
 // Never hand out bare pointers from this module — lifetimes aren't safe
 // against concurrent mutation. Accessors take out-parameters.
@@ -87,6 +95,87 @@ typedef struct {
     uint32_t sample_rate;
     uint8_t  channels;
 } track_info_t;
+
+// --- consistency audit ---
+//
+// The persistence model has weak referential integrity by design:
+// playlists hold track_ids by value and the server only logs +
+// skips dangling refs at playback time. Pre-fix, when uploads hit
+// heap-frag and save_now() returned NO_MEM after retries, we'd
+// leave tracks.json half-updated:
+//   - some uploads committed file-to-SD but failed to persist their
+//     index entry → file orphans on SD with no track row
+//   - some entries persisted as `id+path` but lost their pending
+//     metadata save → "unknown" rows the SPA renders as orphaned
+//   - playlist track_ids ended up referencing track ids that either
+//     never persisted or persisted without metadata
+// The streaming save in content.c eliminates the NO_MEM failure
+// mode going forward, but a card written to during the broken
+// sessions can still boot into the inconsistent state.
+//
+// content_run_audit() walks the loaded model and records what
+// it finds. The API exposes the result via GET /api/audit, and
+// content_repair_orphans() applies the safe subset (strip
+// dangling playlist refs + drop "unknown" track rows whose path
+// no longer exists on SD) and re-runs the audit.
+
+#define CONTENT_AUDIT_MAX_UNKNOWN    32   // unknown-metadata track rows
+#define CONTENT_AUDIT_MAX_DANGLING   64   // playlist refs to nonexistent ids
+#define CONTENT_AUDIT_MAX_ORPHAN_SD  16   // SD files with no track row
+
+typedef struct {
+    uint16_t id;
+    char     path[CONTENT_MAX_PATH_LEN];
+    bool     file_exists;     // path resolves on SD?
+} audit_unknown_track_t;
+
+typedef struct {
+    uint16_t playlist_id;
+    uint16_t track_id;
+} audit_dangling_ref_t;
+
+typedef struct {
+    audit_unknown_track_t unknown   [CONTENT_AUDIT_MAX_UNKNOWN];
+    audit_dangling_ref_t  dangling  [CONTENT_AUDIT_MAX_DANGLING];
+    char                  orphan_sd [CONTENT_AUDIT_MAX_ORPHAN_SD][CONTENT_MAX_PATH_LEN];
+    uint16_t              unknown_count;
+    uint16_t              dangling_count;
+    uint16_t              orphan_sd_count;
+    bool                  truncated;   // any *_count hit its cap?
+    uint32_t              run_at_unix; // last scan time (0 if never)
+} content_audit_t;
+
+// Scan + fill the in-memory audit record. Safe to call at any time;
+// pulls a fresh snapshot of state under the mutex.
+esp_err_t content_run_audit(void);
+
+// Summary numbers + validity flag. Cheap, doesn't copy the entry
+// arrays — the API handler streams entries via the indexed
+// accessors below so the full content_audit_t never sits on a
+// caller's stack (its ~6.5 KB size would blow esp_http_server's
+// 8 KB task stack on the first request).
+typedef struct {
+    uint16_t unknown_count;
+    uint16_t dangling_count;
+    uint16_t orphan_sd_count;
+    bool     truncated;
+    uint32_t run_at_unix;
+    bool     valid;          // false if audit has not been run yet
+} content_audit_summary_t;
+
+void      content_get_audit_summary(content_audit_summary_t *out);
+esp_err_t content_get_audit_unknown_at  (uint16_t i, audit_unknown_track_t *out);
+esp_err_t content_get_audit_dangling_at (uint16_t i, audit_dangling_ref_t  *out);
+esp_err_t content_get_audit_orphan_at   (uint16_t i, char *out, size_t out_sz);
+
+// Apply the safe repairs surfaced by the latest audit: prune
+// dangling playlist refs, drop unknown-metadata tracks whose path
+// no longer exists on SD. Re-runs audit afterward so the caller
+// can fetch updated counts. Does NOT delete files from SD nor
+// drop unknown tracks whose file still exists — those need user
+// confirmation via the regular delete flow.
+esp_err_t content_repair_orphans(uint16_t *out_pruned_refs,
+                                 uint16_t *out_dropped_tracks);
 
 // --- collection identifiers (for MSG_STATE_SAVE_REQUEST dispatch) ---
 
