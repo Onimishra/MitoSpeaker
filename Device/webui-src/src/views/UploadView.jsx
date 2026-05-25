@@ -2,13 +2,15 @@
 //
 //   pick      → file input; selected files become "pending" draft tracks
 //   review    → ID3 metadata pre-populated; user cleans up per-group +
-//               per-track before committing. Non-MP3 inputs (e.g. iTunes
-//               Plus .m4a) are transcoded to MP3 in the background here
-//               — review is interactive immediately for ready files,
-//               just gated on the Upload button until all transcodes
-//               finish. ID3 tags are extracted from the source file
-//               (jsmediatags handles MP4 atoms) BEFORE transcoding,
-//               then preserved on the encoded MP3 — Web Audio's
+//               per-track before committing. Non-MP3 inputs (M4A, WAV,
+//               FLAC, OGG, Opus, AIFF, …) are transcoded to MP3 in the
+//               background here — review is interactive immediately
+//               for ready files, just gated on the Upload button
+//               until all transcodes finish. Metadata tags are
+//               extracted from the source file (jsmediatags handles
+//               ID3 + MP4 atoms; non-tagged formats fall through to
+//               filename-derived defaults) BEFORE transcoding, then
+//               preserved on the encoded MP3 — Web Audio's
 //               decodeAudioData would otherwise strip them.
 //   uploading → sequential POST /api/tracks per file, then PATCH per
 //               file for metadata. Per-file status + overall progress.
@@ -16,9 +18,13 @@
 //               or just land them in the library.
 //
 // Server side stays MP3-only — the firmware's audio actor uses a Helix
-// MP3 decoder, no AAC. Browser-side transcoding lets us accept .m4a
-// from iTunes purchases without shipping a second decoder on the
-// device. Quality target: 192 kbps CBR (see utils/transcode.js).
+// MP3 decoder. Browser-side transcoding lets us accept anything the
+// browser's Web Audio stack can decode without shipping a second
+// decoder on the device. Quality target: 192 kbps CBR (see
+// utils/transcode.js). Decode failures (DRM-protected files, exotic
+// codecs not built into the browser, corrupt bytes) surface as a
+// per-file error with a specific user-facing reason — see the
+// classifyDecodeError helper in transcode.js.
 //
 // Server caps uploads at 50 MB per file. We enforce both extension +
 // size client-side with clear messages so users don't wait out an
@@ -35,9 +41,35 @@ import { transcodeToMp3, needsTranscode } from '../utils/transcode.js';
 
 const MAX_FILE_MB       = 50;
 const MAX_FILE_BYTES    = MAX_FILE_MB * 1024 * 1024;
-const ACCEPTED_EXTS     = ['.mp3', '.m4a'];
-const ACCEPTED_MIME     = 'audio/mpeg,audio/mp4,audio/x-m4a,.mp3,.m4a';
-const ACCEPTED_HINT     = 'MP3 or M4A · up to 50 MB each';
+// Anything the browser's Web Audio decodeAudioData can decode is a
+// valid input — the transcoder gates on the actual decode call, so
+// this list is just the file-picker filter + drop-time sanity check.
+// We err on the side of letting things through; the decoder is the
+// real authority and produces a clear error message if it can't.
+const ACCEPTED_EXTS = [
+  '.mp3',
+  '.m4a', '.mp4', '.aac',
+  '.wav', '.wave',
+  '.flac',
+  '.opus',
+  '.ogg', '.oga',
+  '.webm',
+  '.aiff', '.aif',
+];
+// MIME list for the <input accept> attribute. Browsers vary on which
+// MIME they tag a given file with (e.g. .flac is sometimes audio/flac,
+// sometimes audio/x-flac, sometimes blank), so we list the common
+// variants and the bare extensions as fallback.
+const ACCEPTED_MIME = [
+  'audio/mpeg', 'audio/mp4', 'audio/x-m4a', 'audio/aac',
+  'audio/wav', 'audio/x-wav', 'audio/wave',
+  'audio/flac', 'audio/x-flac',
+  'audio/ogg', 'audio/opus',
+  'audio/webm',
+  'audio/aiff', 'audio/x-aiff',
+  ...ACCEPTED_EXTS,
+].join(',');
+const ACCEPTED_HINT = 'MP3, M4A, WAV, FLAC, OGG, Opus, AIFF · up to 50 MB each';
 
 export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
   const [phase,  setPhase]  = useState('pick');    // pick | review | uploading | complete
@@ -59,7 +91,7 @@ export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
     for (const f of fileList) {
       const lower = f.name.toLowerCase();
       const okExt = ACCEPTED_EXTS.some(ext => lower.endsWith(ext));
-      if (!okExt)                  { rejected.push({ f, reason: 'not an .mp3 or .m4a file' }); continue; }
+      if (!okExt)                  { rejected.push({ f, reason: 'not a recognised audio file' }); continue; }
       if (f.size > MAX_FILE_BYTES) { rejected.push({ f, reason: `over ${MAX_FILE_MB} MB` }); continue; }
       accepted.push(f);
     }
@@ -145,13 +177,14 @@ export function UploadView({ refresh, navigate, onMenu, existingPlaylists }) {
           : x));
       } catch (e) {
         console.error('transcode failed', d.file.name, e);
+        // Prefer the TranscodeError's userMessage (specific reason +
+        // suggestion). Fall back for any other unexpected throw.
+        const msg = e?.userMessage
+          || `Couldn't convert “${d.file.name}”. The file may be corrupt or in an unsupported format.`;
         setDrafts(ds => ds.map(x => x.tid === d.tid && x.transcode
           ? {
               ...x,
-              transcode: {
-                state: 'failed', frac: 0,
-                error: 'Could not convert this file. It may be DRM-protected or corrupt.',
-              },
+              transcode: { state: 'failed', frac: 0, error: msg },
             }
           : x));
       }
@@ -258,8 +291,11 @@ function PickPhase({ onMenu, inputRef, onChoose, onFiles, onDropFiles, onCancel 
       for (const it of items) {
         if (it.kind !== 'file') continue;
         const mime = (it.type || '').toLowerCase();
-        const isOurAudio =
-          mime === 'audio/mpeg' || mime === 'audio/mp4' || mime === 'audio/x-m4a';
+        // Any audio/* MIME is potentially acceptable — the transcoder
+        // is the final authority on whether decodeAudioData can
+        // actually handle it. Drag classification is a UX hint, not
+        // an enforcement gate.
+        const isOurAudio = mime.startsWith('audio/');
         if (isOurAudio)            { continue; }
         if (mime === '')           { allOk = false; continue; }   // unknown — let drop decide
         // Recognised but not ours.
@@ -593,7 +629,7 @@ function TrackRow({ track: t, isLast, onTrackPatch, onRemoveTrack }) {
           style={trackInputStyle({ fontWeight: 500 })}
         />
         {queued && (
-          <span title="This .m4a will be converted to MP3 on upload." style={{
+          <span title="This non-MP3 file will be converted to MP3 on upload." style={{
             flexShrink: 0,
             fontFamily: 'var(--font-mono)', fontSize: 10,
             letterSpacing: '0.08em', textTransform: 'uppercase',

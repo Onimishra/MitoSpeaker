@@ -904,11 +904,19 @@ static esp_err_t handle_post_track(httpd_req_t *req) {
         return send_json_error(req, "413 Payload Too Large", "file exceeds 50 MB");
     }
 
-    // Pull the filename from X-Filename.
-    char fname[CONTENT_MAX_NAME_LEN];
+    // Pull the filename from X-Filename. The buffer here is larger than
+    // CONTENT_MAX_NAME_LEN on purpose — client-supplied names can be long
+    // (e.g. iTunes "<title> (Remastered <year>).mp3"), and sanitize_filename()
+    // in content.c truncates the stem to fit the on-disk name. Reject only
+    // headers truly missing or pathologically large.
+    char fname[256];
     size_t fname_len = httpd_req_get_hdr_value_len(req, "X-Filename");
-    if (fname_len == 0 || fname_len >= sizeof(fname)) {
+    if (fname_len == 0) {
         return send_json_error(req, "400 Bad Request", "X-Filename header required");
+    }
+    if (fname_len >= sizeof(fname)) {
+        return send_json_error(req, "400 Bad Request",
+                               "X-Filename header too long (max 255 bytes)");
     }
     if (httpd_req_get_hdr_value_str(req, "X-Filename", fname, sizeof(fname)) != ESP_OK) {
         return send_json_error(req, "400 Bad Request", "X-Filename header unreadable");

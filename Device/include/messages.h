@@ -58,6 +58,10 @@ typedef enum {
                                // current completed. playback updates index +
                                // schedules the next prefetch.
     MSG_AUDIO_POSITION_TICK,
+    MSG_AUDIO_READ_ERROR,      // audio: SD read failed mid-stream. Distinct
+                               // from TRACK_ENDED — never treat as a normal
+                               // end-of-track. Payload carries errno and the
+                               // last byte offset that read successfully.
 
     // ---- web mode / lifecycle ----
     MSG_WEB_MODE_ENTERED,
@@ -99,6 +103,9 @@ typedef struct {
 
         // leds (error code 1..12, displayed as N red LEDs on the ring)
         struct { uint8_t code; }                            error;
+
+        // audio: SD read failure mid-stream.
+        struct { int err_no; uint32_t last_good_offset; }   read_error;
 
         // runtime settings: generic u16 parameter (idle threshold seconds etc.)
         struct { uint16_t value; }                          setting;

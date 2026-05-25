@@ -6,6 +6,7 @@
 #include "controls.h"
 #include "idle.h"
 #include "leds.h"
+#include "logger.h"
 #include "messages.h"
 #include "playback.h"
 #include "power.h"
@@ -102,6 +103,21 @@ void app_main(void) {
     // signal left.
     ESP_ERROR_CHECK(leds_start());
 
+    // Fire the boot LED preview as early as possible so the user sees the
+    // ring light up while the rest of the boot sequence (storage mount,
+    // logger, audio init, etc.) runs in the background. Used to be
+    // published by playback at ~T+2.7 s; moving it here lights the ring
+    // at ~T+1 s. The level reflects the user's persisted volume (read
+    // straight from NVS via playback_peek_persisted_volume_pct so the
+    // "ah, this is how loud it'll be" semantics survive the move) —
+    // NVS was already initialized above, and the helper opens it
+    // read-only without touching playback actor state.
+    {
+        msg_t m = { .kind = MSG_LED_BOOT_PREVIEW };
+        m.payload.volume.level = playback_peek_persisted_volume_pct();
+        bus_publish(&m);
+    }
+
     // storage is best-effort at boot — if the SD card is missing or wiring is
     // wrong, we log loudly and show error code 1 on the ring, but continue
     // the boot so the user can see LED feedback instead of a boot loop.
@@ -113,18 +129,19 @@ void app_main(void) {
         publish_led_error(ERR_CODE_SD_MOUNT);
     }
 
+    // logger comes right after storage so SD logging captures every
+    // ESP_LOG from the rest of the boot sequence. If storage_start
+    // failed, logger_start is a no-op (it stats /sdcard and bails). On
+    // cold boot it rotates to a fresh file; on deep-sleep wake it
+    // appends to the existing session's file so suspend-resume reads as
+    // one log.
+    (void)logger_start();
+
     esp_err_t controls_err = controls_start();
     if (controls_err != ESP_OK) {
         // Controls is mostly recoverable — user can insert a card without
         // buttons. Log but no dedicated error code assigned yet.
         ESP_LOGE(TAG, "controls_start failed: %s", esp_err_to_name(controls_err));
-    }
-
-    esp_err_t rfid_err = rfid_start();
-    if (rfid_err != ESP_OK) {
-        ESP_LOGE(TAG, "rfid_start failed: %s — continuing without RFID",
-                 esp_err_to_name(rfid_err));
-        publish_led_error(ERR_CODE_RFID_INIT);
     }
 
     esp_err_t audio_err = audio_start();
@@ -133,11 +150,27 @@ void app_main(void) {
         publish_led_error(ERR_CODE_AUDIO_INIT);
     }
 
-    // playback orchestrates the others; has to come after storage/audio/rfid/
-    // controls so its subscribers find their publishers up and running.
+    // playback subscribes to MSG_RFID_CARD_*, MSG_AUDIO_*, MSG_BTN_*, etc.
+    // The bus is a topic broker — subscriptions don't need publishers to be
+    // up first; the real constraint is that subscriptions must be in place
+    // BEFORE any publisher fires. Hence: playback_start (subscribes) comes
+    // before rfid_start (which begins polling + publishes on first detection
+    // within ~10 ms of task spawn).
     esp_err_t playback_err = playback_start();
     if (playback_err != ESP_OK) {
         ESP_LOGE(TAG, "playback_start failed: %s", esp_err_to_name(playback_err));
+    }
+
+    // rfid spawned after playback (and any other subscriber) — its task
+    // polls immediately on spawn and a card-in-slot publish at boot was
+    // racing playback's bus_subscribe call, dropping the message and
+    // leaving the device on BOOT_PREVIEW with no music. (Symptom: card
+    // present at boot, music doesn't start, remove+reinsert fixes it.)
+    esp_err_t rfid_err = rfid_start();
+    if (rfid_err != ESP_OK) {
+        ESP_LOGE(TAG, "rfid_start failed: %s — continuing without RFID",
+                 esp_err_to_name(rfid_err));
+        publish_led_error(ERR_CODE_RFID_INIT);
     }
 
     // power handles graceful shutdown (5 s encoder hold). Bringing it up

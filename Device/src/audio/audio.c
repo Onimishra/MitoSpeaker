@@ -28,6 +28,7 @@
 #include "driver/i2s_std.h"
 #include "esp_check.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -102,6 +103,12 @@ static int16_t   s_pcm[AUDIO_PCM_SAMPLES];
 // Position tracking, measured in samples-per-channel into the current file.
 static uint32_t  s_samples_played    = 0;
 static uint32_t  s_last_tick_pos_ms  = 0;
+
+// File offset that the last successful fread reached. Reported in
+// MSG_AUDIO_READ_ERROR so a post-mortem can see how far the SD got
+// before failing — distinguishes "card died at second 3" from
+// "card died at second 30 of the same file".
+static uint32_t  s_last_good_offset  = 0;
 
 static float     s_volume = AUDIO_DEFAULT_VOLUME;
 static int       s_volume_percent = (int)(AUDIO_DEFAULT_VOLUME * 100);
@@ -280,10 +287,14 @@ static void close_file(void) {
     s_bytes_in         = 0;
     s_samples_played   = 0;
     s_last_tick_pos_ms = 0;
+    s_last_good_offset = 0;
 }
 
 // Forward declaration — defined below alongside seek_to_position_ms.
 static uint32_t id3v2_audio_start_for(FILE *f);
+// Forward declaration — emit_read_error is defined down with the other
+// "emit_*" helpers but is called from handle_play above on fopen failure.
+static void emit_read_error(int err_no);
 
 // Discard whatever's in the prefetched-next slot. Called on stop, on
 // manual NEXT/PREV (since the user may have jumped to a track other
@@ -492,14 +503,21 @@ static void handle_play(const char *path, uint32_t start_ms) {
     close_file();
     // Prefetch was for a different track than the user wants — drop it.
     close_next_file();
+    // Record the path before fopen so emit_read_error can name it in
+    // the failure case below.
+    strncpy(s_current_path, path, sizeof(s_current_path) - 1);
+    s_current_path[sizeof(s_current_path) - 1] = '\0';
     s_file = fopen(path, "rb");
     if (!s_file) {
-        ESP_LOGE(TAG, "fopen %s failed: errno=%d", path, errno);
+        int saved_errno = errno;
+        // Used to be a silent state change — but a wedged SD causes
+        // every subsequent fopen to fail, and playback had no idea
+        // why "press next" produced no audio. Surface it so the
+        // consecutive-error counter on the playback side can react.
+        emit_read_error(saved_errno);
         set_state(AUDIO_IDLE);
         return;
     }
-    strncpy(s_current_path, path, sizeof(s_current_path) - 1);
-    s_current_path[sizeof(s_current_path) - 1] = '\0';
 
     // Mid-playback track skip: state is still PLAYING throughout
     // (user pressed NEXT / PREV without a stop in between), so the
@@ -545,6 +563,24 @@ static void emit_track_ended(void) {
     bus_publish(&m);
 }
 
+// Fired only when fread hit a real SD error (ferror set), never on a
+// clean EOF. Carries errno + last good byte offset so the post-mortem
+// log can pinpoint how far the SD got before going bad. playback
+// reacts to this very differently from TRACK_ENDED — no auto-advance,
+// LED error code, and on a run of these we eventually reboot.
+static void emit_read_error(int err_no) {
+    ESP_LOGE(TAG, "SD read error: path=%s errno=%d last_good_offset=%u "
+                  "samples_played=%u free_heap=%u largest_block=%u",
+             s_current_path, err_no, (unsigned)s_last_good_offset,
+             (unsigned)s_samples_played,
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    msg_t m = { .kind = MSG_AUDIO_READ_ERROR };
+    m.payload.read_error.err_no           = err_no;
+    m.payload.read_error.last_good_offset = s_last_good_offset;
+    bus_publish(&m);
+}
+
 // Fired after a gapless swap. Informational — playback uses it to
 // advance its s_track_index and to publish the next PREFETCH. Audio
 // keeps decoding; this isn't a stop event.
@@ -566,23 +602,62 @@ static void emit_position_tick_if_due(void) {
 
 // --------------------------- decode one MP3 frame ---------------------------
 
-// Returns true to keep going (either produced a frame, or needs more input),
-// false only on true end-of-stream (EOF + empty buffer + no sync available).
-static bool decode_one_frame(void) {
-    // Refill input buffer when it's getting low. On EOF we let whatever is
-    // already in the buffer decode out, then return false next time around.
+typedef enum {
+    DECODE_OK,           // produced a frame, or buffer still has data; keep going
+    DECODE_EOF,          // clean end-of-file, buffer fully drained
+    DECODE_READ_ERROR,   // fread set ferror — SD I/O failure mid-stream
+} decode_result_t;
+
+// Used by decode_one_frame to surface the failing errno to the caller
+// without changing the return signature for the common path. Sticky
+// across calls until the caller acts on DECODE_READ_ERROR.
+static int s_last_read_errno = 0;
+
+// Refill the input buffer when it drops under the refill threshold and
+// drive one MP3 frame through Helix to I2S.
+//
+// Return value distinguishes the three reasons the caller might want
+// to stop the decode loop, only one of which is "track is over":
+//   DECODE_OK         — keep going. The frame may have been a
+//                       partial-input no-op (ERR_MP3_INDATA_UNDERFLOW)
+//                       or a successful PCM write.
+//   DECODE_EOF        — fread returned 0 with feof set and the buffer
+//                       is now empty. Legitimate end of file.
+//   DECODE_READ_ERROR — fread set ferror, i.e. the SD failed an I/O.
+//                       Pre-existing buffer bytes are abandoned —
+//                       there's no point decoding more from a stream
+//                       we can't refill.
+static decode_result_t decode_one_frame(void) {
     if (s_bytes_in < AUDIO_REFILL_BELOW && s_file) {
         size_t want = AUDIO_INBUF_BYTES - s_bytes_in;
+        // Clear errno before fread so a residual value from an
+        // unrelated syscall earlier in the task doesn't leak into the
+        // error report when fread itself doesn't set it.
+        errno = 0;
         size_t n = fread(s_inbuf + s_bytes_in, 1, want, s_file);
-        s_bytes_in += (int)n;
-        if (n == 0 && feof(s_file) && s_bytes_in == 0) {
-            return false;  // fully drained
+        if (n > 0) {
+            s_bytes_in += (int)n;
+            long pos = ftell(s_file);
+            if (pos >= 0) s_last_good_offset = (uint32_t)pos;
+        } else {
+            // n == 0 means either EOF or a real read error. They look
+            // identical at the size returned; ferror is the only way
+            // to tell, and we MUST check it — treating an error as EOF
+            // is the bug that caused playback to "just end" silently
+            // when the SD locked up.
+            if (ferror(s_file)) {
+                s_last_read_errno = errno;
+                return DECODE_READ_ERROR;
+            }
+            if (feof(s_file) && s_bytes_in == 0) {
+                return DECODE_EOF;
+            }
         }
     }
-    if (s_bytes_in == 0) return false;
+    if (s_bytes_in == 0) return DECODE_EOF;
 
     int offset = MP3FindSyncWord(s_inbuf, s_bytes_in);
-    if (offset < 0) { s_bytes_in = 0; return true; }
+    if (offset < 0) { s_bytes_in = 0; return DECODE_OK; }
     if (offset > 0) {
         memmove(s_inbuf, s_inbuf + offset, s_bytes_in - offset);
         s_bytes_in -= offset;
@@ -593,13 +668,13 @@ static bool decode_one_frame(void) {
     int derr = MP3Decode(s_mp3, &rp, &bytes_left, s_pcm, 0);
     if (derr == ERR_MP3_INDATA_UNDERFLOW) {
         // Incomplete frame — keep buffer intact, come back after refill.
-        return true;
+        return DECODE_OK;
     }
     if (derr != ERR_MP3_NONE) {
         ESP_LOGW(TAG, "MP3Decode err %d, resyncing", derr);
         memmove(s_inbuf, s_inbuf + 1, s_bytes_in - 1);
         s_bytes_in--;
-        return true;
+        return DECODE_OK;
     }
 
     int consumed = s_bytes_in - bytes_left;
@@ -628,7 +703,7 @@ static bool decode_one_frame(void) {
             memmove(s_inbuf, s_inbuf + 1, s_bytes_in - 1);
             s_bytes_in--;
         }
-        return true;
+        return DECODE_OK;
     }
 
     i2s_reconfigure_for((uint32_t)fi.samprate, (uint8_t)fi.nChans);
@@ -661,7 +736,7 @@ static bool decode_one_frame(void) {
     }
 
     emit_position_tick_if_due();
-    return true;
+    return DECODE_OK;
 }
 
 // --------------------------- message dispatch ---------------------------
@@ -718,8 +793,9 @@ static void audio_task(void *arg) {
         }
 
         if (s_state == AUDIO_PLAYING) {
-            if (!decode_one_frame()) {
-                // Track hit EOF. If there's a prefetched next track
+            decode_result_t r = decode_one_frame();
+            if (r == DECODE_EOF) {
+                // Clean end-of-file. If there's a prefetched next track
                 // ready, swap into it without going through the
                 // silence-flush stop path — that's the gapless case.
                 // Otherwise emit TRACK_ENDED and stop normally.
@@ -731,7 +807,15 @@ static void audio_task(void *arg) {
                     emit_track_ended();
                     handle_stop();
                 }
+            } else if (r == DECODE_READ_ERROR) {
+                // SD failed mid-stream. Do NOT consume_next — the next
+                // file would just fail the same way and noisily emit a
+                // bogus TRACK_ADVANCED first. Stop cleanly and let
+                // playback decide what to do (LED error, restart, …).
+                emit_read_error(s_last_read_errno);
+                handle_stop();
             }
+            // DECODE_OK falls through to the next iteration.
         }
     }
 }

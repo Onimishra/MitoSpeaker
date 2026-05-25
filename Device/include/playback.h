@@ -23,6 +23,15 @@ esp_err_t playback_start(void);
 // (no effective cap).
 uint8_t playback_get_max_volume_percent(void);
 
+// Read the persisted volume from NVS and return it as a 0..100 percent
+// of the per-device max-volume cap (same scale as MSG_LED_VOLUME_SHOW /
+// MSG_LED_BOOT_PREVIEW payloads). Safe to call before playback_start —
+// it opens NVS read-only and does not touch any actor state. Returns
+// the default (50 %) if NVS isn't open, the key is missing, or any
+// other error — never panics. Intended for early-boot UI feedback (the
+// ring's boot preview) before the playback actor is up.
+uint8_t playback_peek_persisted_volume_pct(void);
+
 // Copy the UID of the currently-inserted RFID card into `uid_out`.
 // Writes the UID length to `*len_out`. Returns ESP_OK if a card is
 // present, ESP_ERR_NOT_FOUND if no card. `uid_out` must have room for

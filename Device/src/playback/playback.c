@@ -23,15 +23,19 @@
 
 #include "bus.h"
 #include "content.h"
+#include "logger.h"
 #include "messages.h"
 
 #include "esp_log.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+
+#include <errno.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -45,6 +49,22 @@
 
 #define PREV_THRESHOLD_MS        5000   // AGENTS.md: <5s → prev track, ≥5s → restart
 #define DEFAULT_VOLUME_PERCENT     50
+
+// SD read-error policy. A single transient error stops audio and shows
+// the SD-FS error code on the ring. After this many consecutive I/O
+// failures with no successful read in between, we call esp_restart() —
+// a cold boot remounts the SD which clears the FatFs side of any stuck
+// state. Three is empirical: enough to ride out a single bad-cluster
+// retry, few enough that the user doesn't keep poking a dead device.
+//
+// ENOENT (file missing) does NOT increment the counter — a stale track
+// reference shouldn't drive the device into a reboot loop. Real I/O
+// errors (EIO, ETIMEDOUT, anything not ENOENT) do.
+#define SD_ERROR_REBOOT_THRESHOLD    3
+
+// LED error code matching AGENTS.md "SD card filesystem error (read/
+// write failure during operation)".
+#define LED_ERR_SD_FS                2
 
 #define VOL_NVS_NAMESPACE         "mito"
 #define VOL_NVS_KEY               "volume"
@@ -98,6 +118,12 @@ static int  s_volume_max_percent = DEFAULT_VOLUME_MAX_PERCENT;
 // the orchestrator so the owner can calmly configure the device without
 // accidentally kicking off fresh playback.
 static bool s_web_mode_active = false;
+
+// Count of consecutive SD read failures with no successful read in
+// between. Reset on any signal that the SD is fine right now (a
+// position tick, a clean track end, a successful gapless advance).
+// Reaches SD_ERROR_REBOOT_THRESHOLD → esp_restart.
+static uint8_t s_sd_error_streak = 0;
 
 static const char *state_name(pb_state_t s) {
     switch (s) {
@@ -218,6 +244,28 @@ static void volume_debounce_cb(TimerHandle_t t) {
     } else {
         ESP_LOGW(TAG, "nvs_set volume: %s", esp_err_to_name(err));
     }
+}
+
+// Public early-boot helper: read persisted volume + per-device cap from
+// NVS, scale to pct-of-cap, return. Used by main.c to fire the boot LED
+// preview before the playback actor is up. Mirrors the math of
+// volume_as_pct_of_max() but operates on locally-fetched NVS values
+// rather than this actor's static state.
+uint8_t playback_peek_persisted_volume_pct(void) {
+    nvs_handle_t h;
+    if (nvs_open(VOL_NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return DEFAULT_VOLUME_PERCENT;
+    }
+    uint8_t v    = DEFAULT_VOLUME_PERCENT;
+    uint8_t vmax = DEFAULT_VOLUME_MAX_PERCENT;
+    (void)nvs_get_u8(h, VOL_NVS_KEY,     &v);
+    (void)nvs_get_u8(h, VOL_MAX_NVS_KEY, &vmax);
+    nvs_close(h);
+    if (v    > 100) v    = 100;
+    if (vmax > 100) vmax = 100;
+    if (vmax == 0)  return 0;
+    if (v > vmax)   v = vmax;
+    return (uint8_t)((v * 100) / vmax);
 }
 
 static void load_volume_from_nvs(void) {
@@ -568,8 +616,69 @@ static void on_play_pause_pressed(void) {
 
 static void on_position_tick(const msg_t *m) {
     s_position_ms = m->payload.position.position_ms;
+    // A tick means audio just consumed PCM from a successful decode,
+    // which only happens after a successful SD read. The SD is OK
+    // right now, so clear any prior error streak.
+    s_sd_error_streak = 0;
     // Don't persist every tick — event-driven saves (play, pause, track
     // change, card removal) cover the important cases without SD wear.
+}
+
+// Audio reports it couldn't read from the SD. Distinct from TRACK_ENDED
+// — we don't auto-advance (the next track would just fail the same
+// way). Light the SD-FS error code on the ring and bump the streak
+// counter; a run of these flips us to esp_restart() to attempt
+// recovery via a cold-boot remount.
+//
+// ENOENT (file missing) is excluded from the streak: a stale playlist
+// reference shouldn't drive the device into a reboot loop. The user
+// still sees the LED so they know something went wrong.
+static void on_audio_read_error(const msg_t *m) {
+    int err_no = m->payload.read_error.err_no;
+    uint32_t last_off = m->payload.read_error.last_good_offset;
+    bool counts_toward_reboot = (err_no != ENOENT);
+
+    if (counts_toward_reboot && s_sd_error_streak < UINT8_MAX) {
+        s_sd_error_streak++;
+    }
+    ESP_LOGE(TAG, "SD read error: errno=%d last_good_offset=%u streak=%u/%u%s",
+             err_no, (unsigned)last_off,
+             s_sd_error_streak, SD_ERROR_REBOOT_THRESHOLD,
+             counts_toward_reboot ? "" : " (ENOENT, not counted)");
+
+    {
+        msg_t led = { .kind = MSG_LED_ERROR };
+        led.payload.error.code = LED_ERR_SD_FS;
+        bus_publish(&led);
+    }
+
+    // Stop any pretense of being mid-playback. The audio actor already
+    // went to IDLE before publishing this, so we just sync our own
+    // state and clear the session pointers.
+    if (s_state == PB_PLAYING || s_state == PB_PAUSED || s_state == PB_TRACK_BOUNDARY) {
+        s_playlist_id = CONTENT_INVALID_ID;
+        s_track_count = 0;
+        s_track_index = 0;
+        s_position_ms = 0;
+        set_state(PB_IDLE);
+    }
+
+    if (s_sd_error_streak >= SD_ERROR_REBOOT_THRESHOLD) {
+        ESP_LOGE(TAG, "SD read errors hit threshold (%u) — calling esp_restart() "
+                      "to attempt cold-boot remount", SD_ERROR_REBOOT_THRESHOLD);
+        // Force both log sinks to flash before the restart so the
+        // failure-context lines above are durable. SPIFFS is the
+        // critical sink here — SD is likely the one that's broken,
+        // so its flush may fail, but SPIFFS will hold the diagnostic
+        // for the next-boot recovery copy.
+        logger_flush();
+        // A small extra pause lets any UART output drain and gives
+        // a chance for the LED ring to repaint the SD-FS error code
+        // before the visible reboot. Anything still in flight by
+        // this point is best-effort.
+        vTaskDelay(pdMS_TO_TICKS(200));
+        esp_restart();
+    }
 }
 
 // Final persistence pass before the power board cuts the rail. Called
@@ -637,6 +746,10 @@ static void on_web_mode_exited(void) {
 static void on_track_ended(void) {
     if (s_state != PB_PLAYING) return;
 
+    // Reached real EOF — every byte of the track read cleanly. Whatever
+    // SD trouble we had before this is in the past.
+    s_sd_error_streak = 0;
+
     bool has_next = (s_track_index + 1 < s_track_count);
 
     if (!has_next) {
@@ -681,6 +794,9 @@ static void on_track_ended(void) {
 // file).
 static void on_track_advanced(void) {
     if (s_state != PB_PLAYING) return;
+    // Gapless EOF reached cleanly — same signal as on_track_ended that
+    // the SD just delivered a full track without error.
+    s_sd_error_streak = 0;
     if (s_track_index + 1 >= s_track_count) {
         // Shouldn't happen — audio wouldn't have had anything to
         // consume — but guard anyway.
@@ -709,14 +825,12 @@ static void playback_task(void *arg) {
     // once someone plays something.
     publish_volume();
 
-    // Fire the boot volume preview. leds/ fades it in, holds 3 s, fades
-    // out — so the user sees "ah, this is how loud it'll be" before any
-    // playback starts. Preempted by anything higher priority (errors, etc.).
-    {
-        msg_t m = { .kind = MSG_LED_BOOT_PREVIEW };
-        m.payload.volume.level = volume_as_pct_of_max();
-        bus_publish(&m);
-    }
+    // (Boot LED preview is published from main.c right after leds_start
+    // now — that fires ~1.7 s earlier than it did from here, giving the
+    // user immediate visual confirmation that the device is booting.
+    // It reads the persisted volume directly via
+    // playback_peek_persisted_volume_pct(), so the level shown still
+    // reflects "how loud it'll be" — same semantics, just earlier.)
 
     msg_t msg;
     for (;;) {
@@ -734,6 +848,7 @@ static void playback_task(void *arg) {
             case MSG_AUDIO_TRACK_ENDED:    on_track_ended();       break;
             case MSG_AUDIO_TRACK_ADVANCED: on_track_advanced();    break;
             case MSG_AUDIO_POSITION_TICK:  on_position_tick(&msg); break;
+            case MSG_AUDIO_READ_ERROR:     on_audio_read_error(&msg); break;
             case MSG_BTN_NEXT_PRESSED:     on_next_pressed();      break;
             case MSG_BTN_PREV_PRESSED:     on_prev_pressed();      break;
             case MSG_ENC_SHORT_PRESS:      on_play_pause_pressed(); break;
@@ -788,6 +903,7 @@ esp_err_t playback_start(void) {
     bus_subscribe(MSG_AUDIO_TRACK_ENDED,   s_queue);
     bus_subscribe(MSG_AUDIO_TRACK_ADVANCED, s_queue);
     bus_subscribe(MSG_AUDIO_POSITION_TICK, s_queue);
+    bus_subscribe(MSG_AUDIO_READ_ERROR,    s_queue);
     bus_subscribe(MSG_BTN_NEXT_PRESSED,    s_queue);
     bus_subscribe(MSG_BTN_PREV_PRESSED,    s_queue);
     bus_subscribe(MSG_ENC_SHORT_PRESS,     s_queue);

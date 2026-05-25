@@ -98,7 +98,13 @@
 #define KEEPALIVE_SUPPRESS_TAIL_MS 300
 
 static volatile bool s_keepalive_active = false;
-#define KEEPALIVE_TASK_STACK    2048
+// 4 KB rather than the 2 KB the body alone needs: the global vprintf
+// hook installed by logger/ adds ~256 bytes of stack to every ESP_LOG
+// call (200-byte line buffer + va_copy + vsnprintf), and at this
+// priority an ISR can also land on the task's stack at any time.
+// 2 KB was tight enough to overflow on the first ESP_LOGI; 4 KB
+// leaves comfortable headroom for the hook + worst-case ISR frame.
+#define KEEPALIVE_TASK_STACK    4096
 #define KEEPALIVE_TASK_PRIO        2
 
 // Panic watchdog. Polls the encoder button directly (bypassing the
@@ -109,7 +115,11 @@ static volatile bool s_keepalive_active = false;
 // 10 s encoder hold that controls/ also publishes via MSG_ENC_HELD_10S.
 #define PANIC_POLL_MS              50
 #define PANIC_HOLD_MS           10000
-#define PANIC_TASK_STACK        2048
+// 4 KB for the same reason as KEEPALIVE_TASK_STACK — the vprintf
+// hook expanded every ESP_LOG into a much larger stack frame than
+// the previous direct-to-UART path, and 2 KB no longer covers the
+// first ESP_LOGI at the top of panic_task.
+#define PANIC_TASK_STACK        4096
 
 // KEY is active-low. Open-drain: we pull LOW or release (high-Z).
 #define PIN_POWER_KEY_ACTIVE_LEVEL    0

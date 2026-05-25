@@ -1,5 +1,51 @@
 # Project-level sdkconfig overrides. Applied on top of board defaults.
 #
+# Flash size. Hardware is ESP32-S3-N16R8 (16 MB flash, 8 MB PSRAM). Default
+# board config assumes 8 MB; override so the bootloader and partition table
+# can address the full chip. Required for the dual-OTA layout in
+# partitions.csv (otadata + ota_0 + ota_1 + storage spans 16 MB).
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+
+# PSRAM. The "R8" in N16R8 is 8 MB octal PSRAM wired to the chip's internal
+# IOMUX pins (GPIO 33-37 are reserved by Espressif's reference design and
+# not exposed on the module — safe to enable without touching board wiring).
+# Adds ~8 MB to the heap pool, which gives Wi-Fi/lwIP buffers + large web-UI
+# allocations room to breathe without crowding the ~320 KB internal SRAM.
+#
+# Speed: 80M is the safe default for octal PSRAM. 120M is possible but
+# requires temperature compensation and tighter flash timing coordination;
+# revisit only if profiling shows PSRAM bandwidth is the bottleneck.
+#
+# DMA caveat: PSRAM is NOT DMA-capable. I2S audio buffers and SD card
+# transfer buffers must stay in internal SRAM. The IDF drivers allocate
+# their own DMA buffers with MALLOC_CAP_DMA, so they're unaffected. The
+# audio actor's StreamBuffer is CPU-touched (no DMA), so PSRAM placement
+# is functionally fine — but if audio glitches after enabling PSRAM,
+# pin the StreamBuffer to internal SRAM via heap_caps_malloc(MALLOC_CAP_INTERNAL).
+#
+# - SPIRAM_MALLOC_ALWAYSINTERNAL=16384: allocations under 16 KB prefer
+#   internal SRAM (faster). Larger allocations land in PSRAM.
+# - SPIRAM_MALLOC_RESERVE_INTERNAL=32768: reserve 32 KB of internal SRAM
+#   that only DMA-capable allocations can pull from — protects audio/SD
+#   from heap-fragmentation starvation under Wi-Fi load.
+# - SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y: Wi-Fi and lwIP allocate from PSRAM
+#   first, freeing internal SRAM. Major win given the captive-portal
+#   heap pressure tuned for in LWIP_TCP_* settings below.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_TYPE_AUTO=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# Skip the bootloader PSRAM memory test (~440 ms at every cold boot).
+# We validated the part at bring-up; re-running the test on every boot
+# isn't worth the latency. Re-enable temporarily (=y) if you suspect
+# flaky PSRAM.
+CONFIG_SPIRAM_MEMTEST=n
+
 # Enable FatFs long-filename support. Mito's on-SD state files use names like
 # `playlists.json` (4-char extension) and user-uploaded music filenames
 # regularly exceed the 8.3 limit. Without LFN, fopen() returns EINVAL on

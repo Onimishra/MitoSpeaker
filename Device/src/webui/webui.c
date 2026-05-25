@@ -22,6 +22,7 @@
 #include "api.h"
 #include "bus.h"
 #include "dns_server.h"
+#include "logger.h"
 #include "messages.h"
 
 #include "esp_err.h"
@@ -444,11 +445,21 @@ static void enter_active(void) {
     bus_publish(&entered);
     msg_t leds_pulse = { .kind = MSG_LED_WEB_MODE_PULSE };
     bus_publish(&leds_pulse);
+    // Release the SD logging sink to free ~10 KB for the AP / HTTP
+    // server. Done LAST so the entry sequence (AP up, server up,
+    // ENTERED handlers) is captured to SD. From here on only SPIFFS
+    // captures, and the gap is recovered to SD on the next boot.
+    logger_disable_sd_sink();
 }
 
 static void exit_active(void) {
     if (s_state == WEBUI_INACTIVE) return;
     ESP_LOGI(TAG, "exiting web-management mode");
+    // Bring the SD sink back BEFORE we tear down so the tear-down
+    // sequence (server stop, AP stop, EXITED handlers) is captured
+    // to SD as well as SPIFFS. The wifi/HTTP side is finishing, so
+    // the RAM is becoming available again.
+    logger_enable_sd_sink();
     tear_down_server();
     tear_down_ap();
     s_state = WEBUI_INACTIVE;

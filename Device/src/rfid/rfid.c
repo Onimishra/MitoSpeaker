@@ -95,7 +95,7 @@ static const char *TAG = "rfid";
 // case "removed" latency is ~2 s — well inside our 1-2 s comfort window.
 // Bumping MISS_THRESHOLD to 1 would halve the latency but cause spurious
 // removes when a kid wobbles a card near the edge of the field.
-#define POLL_INTERVAL_MS    1000
+#define POLL_INTERVAL_MS    333
 #define MISS_THRESHOLD      2
 
 // RF activation delay: ISO 14443-3 requires ~5 ms between field-on and the

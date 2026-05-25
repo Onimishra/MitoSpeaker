@@ -15,7 +15,7 @@ file(GLOB_RECURSE app_sources ${CMAKE_SOURCE_DIR}/src/*.c)
 idf_component_register(
     SRCS ${app_sources}
     INCLUDE_DIRS "../include"
-    REQUIRES driver led_strip freertos log fatfs sdmmc vfs json button knob esp_event esp_driver_i2s nvs_flash
+    REQUIRES driver led_strip freertos log fatfs sdmmc spiffs vfs json button knob esp_event esp_driver_i2s nvs_flash
              esp_wifi esp_http_server esp_netif esp_driver_spi esp_driver_gpio
 )
 

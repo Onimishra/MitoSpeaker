@@ -1,11 +1,11 @@
-// transcode.js — client-side AAC (M4A) → MP3 transcoding so the
-// firmware can stay MP3-only.
+// transcode.js — client-side audio → MP3 transcoding so the firmware
+// can stay MP3-only.
 //
 // Pipeline:
 //   1. file.arrayBuffer()           → raw bytes
-//   2. AudioContext.decodeAudioData → Float32 PCM (browser-native AAC
-//                                     decode; works on Chrome/Safari/
-//                                     Firefox without any dependency)
+//   2. AudioContext.decodeAudioData → Float32 PCM (browser-native
+//                                     decode for whatever formats
+//                                     the browser supports)
 //   3. Float32 → Int16 per channel  → lamejs input format
 //   4. lamejs Mp3Encoder            → MP3 frames, encoded in chunks
 //                                     with control yielded between
@@ -15,8 +15,9 @@
 //
 // Why this stack:
 //   - decodeAudioData is free, works in every modern browser, and
-//     handles AAC LC/HE-AAC, MP3, WAV, OGG, FLAC. We avoid shipping
-//     a JS-side AAC decoder.
+//     handles whatever the browser ships an audio decoder for —
+//     practically: MP3, AAC (M4A / MP4), WAV, FLAC, Opus, Vorbis
+//     (Ogg / WebM), AIFF. We avoid shipping any JS-side decoder.
 //   - lamejs is ~140 KB minified, encodes MP3 in pure JS, is what
 //     every "convert to MP3 in the browser" tutorial uses for a
 //     reason — it's the only thing that works with reasonable speed
@@ -26,6 +27,11 @@
 // Quality choice: 192 kbps CBR. iTunes Plus AAC is encoded at 256
 // kbps; transcoding to 192 MP3 is roughly transparent for the kids-
 // speaker use case while keeping file sizes reasonable.
+//
+// Error handling: decodeAudioData throws a DOMException whose .name
+// tells us why. We wrap that into a TranscodeError with a stable
+// `code` + a user-facing `userMessage` so the SPA can render a clear
+// explanation instead of a generic "transcode failed".
 
 import lamejs from '@breezystack/lamejs';
 
@@ -59,6 +65,58 @@ function f32ToI16(f32) {
 // thread for ~5 seconds otherwise — too long.
 const yieldToUi = () => new Promise(r => setTimeout(r, 0));
 
+// Carry a stable code + a user-facing message alongside the underlying
+// browser error. Callers render `userMessage` directly; the original
+// error is preserved as `cause` for the console / dev tools.
+export class TranscodeError extends Error {
+  constructor(code, userMessage, cause) {
+    super(userMessage);
+    this.name        = 'TranscodeError';
+    this.code        = code;          // 'decode_unsupported' | 'decode_corrupt' | 'unknown'
+    this.userMessage = userMessage;
+    if (cause) this.cause = cause;
+  }
+}
+
+// Translate a decodeAudioData rejection into a user-facing reason.
+// The Web Audio spec defines two error names for this call:
+//   - EncodingError: the audio data can't be decoded (format the
+//     browser doesn't ship a decoder for, OR DRM-protected content —
+//     e.g. pre-2009 iTunes Music Store .m4a files have `protected`
+//     MP4 atoms that decodeAudioData rejects).
+//   - DataError: the bytes don't parse as audio at all (truncated /
+//     wrong-extension / actually a different file).
+// Safari historically threw plain DOMException without setting .name
+// consistently — we fall through to a generic message.
+function classifyDecodeError(file, cause) {
+  const name = cause && (cause.name || cause.constructor?.name);
+  const ext = (file.name.match(/\.[^.]+$/)?.[0] || '').toLowerCase();
+  if (name === 'EncodingError' || name === 'NotSupportedError') {
+    return new TranscodeError(
+      'decode_unsupported',
+      `Your browser couldn't decode “${file.name}”. `
+      + `${ext} files are usually supported, so the most likely causes are: `
+      + `(1) the file is DRM-protected (common with older iTunes Music Store purchases), `
+      + `(2) it uses a codec your specific browser doesn't ship — try Chrome or Firefox `
+      + `if you're on an older Safari, or (3) the file is partially downloaded.`,
+      cause,
+    );
+  }
+  if (name === 'DataError' || name === 'TypeError') {
+    return new TranscodeError(
+      'decode_corrupt',
+      `“${file.name}” doesn't look like a valid audio file — the bytes couldn't be parsed. `
+      + `The extension might not match the actual contents, or the file may be truncated.`,
+      cause,
+    );
+  }
+  return new TranscodeError(
+    'unknown',
+    `Couldn't convert “${file.name}”: ${cause?.message || 'unknown decoder error'}.`,
+    cause,
+  );
+}
+
 /**
  * Transcode a non-MP3 audio file to MP3.
  *
@@ -80,7 +138,17 @@ export async function transcodeToMp3(file, onProgress) {
   // Float32 channels. It's all-or-nothing — no streaming. For 4 min
   // stereo at 44.1 kHz that's ~84 MB of Float32, manageable on
   // desktop, may be tight on phones.
-  const audioBuf = await audioContext().decodeAudioData(arrayBuf);
+  //
+  // Failures get re-thrown as TranscodeError with a code + user-
+  // facing message so the SPA can show the user what went wrong
+  // (DRM-protected file vs. truly unsupported codec vs. corrupt
+  // bytes) without falling back to a generic error.
+  let audioBuf;
+  try {
+    audioBuf = await audioContext().decodeAudioData(arrayBuf);
+  } catch (e) {
+    throw classifyDecodeError(file, e);
+  }
   if (onProgress) onProgress({ phase: 'decode', frac: 1 });
 
   const sampleRate = audioBuf.sampleRate;
